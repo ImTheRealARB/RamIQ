@@ -1,0 +1,13 @@
+# Build output
+/target
+*.pdb
+
+# Backups of earlier versions
+backup/
+*_backup*
+
+# Secrets and logs
+.env
+.env.*
+!.env.example
+*.log
