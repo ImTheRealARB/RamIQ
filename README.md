@@ -12,6 +12,11 @@
 
 </div>
 
+
+<p align="center">
+  <img src="docs/screenshots/ramiq-overview.png" alt="RamIQ overview: available memory, a breakdown bar, a two-minute usage chart and root-cause findings" width="820">
+</p>
+
 ## Why
 
 Windows PCs often sit at 60 to 80 percent RAM use with nothing open. The cause is usually startup apps, third-party services, driver memory or a cache that looks full. Most "RAM cleaners" hide the problem by squeezing every app's memory, which then faults straight back in. RamIQ shows you where the memory goes, lets you change the real causes, records every change so you can undo it, and keeps a light watchdog in the tray.
