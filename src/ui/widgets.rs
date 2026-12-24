@@ -1,709 +1,522 @@
-//! Shared UI primitives. Views compose these instead of hand-styling frames, so the whole
-//! app follows one system: hairlines and whitespace build hierarchy, not nested boxes.
+//! The controls every page is built from.
+//!
+//! All of them follow the same rules: a visible focus ring for the keyboard, a real disabled
+//! state instead of ignored clicks, and one height (30 px) so rows line up by themselves.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, Layout, Margin, Mesh, Pos2, Rect, Response,
-    Rounding, Sense, Shape, Stroke, Ui, Vec2,
+    self, Align, Color32, CursorIcon, Galley, Layout, Margin, Pos2, Rect, Response, Rounding, Sense,
+    Shape, Stroke, Ui, Vec2,
 };
+use std::sync::Arc;
 
 use super::icons::{self, Icon};
-use super::theme::{self, sp, ty, with_alpha, ThemePalette, RADIUS_CONTROL, RADIUS_SURFACE};
-use crate::format;
+use super::theme::{self, mix, sp, ty, Palette, RADIUS};
+use crate::apps;
+use crate::config::parse_list;
 
-// ---------------------------------------------------------------------------------------------
-// Layout
-// ---------------------------------------------------------------------------------------------
+pub const CONTROL_H: f32 = 30.0;
 
-/// Page title row: title on the left, the page's actions right-aligned on the same line.
-pub fn page_header(ui: &mut Ui, p: &ThemePalette, title: &str, actions: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(32.0);
-        ui.label(theme::semibold(title, ty::TITLE, p.text));
-        ui.with_layout(Layout::right_to_left(Align::Center), actions);
+// ------------------------------------------------------------------------------------------------
+// Buttons
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Primary,
+    Plain,
+    Quiet,
+    Danger,
+}
+
+/// A button, put together step by step: `Button::new("Trim").icon(Icon::Leaf).show(ui, p)`.
+pub struct Button<'a> {
+    label: &'a str,
+    icon: Option<Icon>,
+    kind: Kind,
+    enabled: bool,
+    width: Option<f32>,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self { label, icon: None, kind: Kind::Plain, enabled: true, width: None }
+    }
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    /// The one main action of a page.
+    pub fn primary(mut self) -> Self {
+        self.kind = Kind::Primary;
+        self
+    }
+    /// No outline until hovered.
+    pub fn quiet(mut self) -> Self {
+        self.kind = Kind::Quiet;
+        self
+    }
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui, p: &Palette) -> Response {
+        let text = match (self.enabled, self.kind) {
+            (false, _) => p.text3,
+            (_, Kind::Primary) => p.on_signal,
+            (_, Kind::Danger) => p.crit,
+            (_, Kind::Quiet) => p.text2,
+            (_, Kind::Plain) => p.text,
+        };
+        let galley = ui.painter().layout_no_wrap(self.label.to_string(), theme::strong_font(ty::SMALL), text);
+        let icon_w = if self.icon.is_some() { 15.0 + 6.0 } else { 0.0 };
+        let pad = if self.kind == Kind::Quiet { sp::SM } else { 13.0 };
+        let content = galley.size().x + icon_w;
+        let size = Vec2::new(self.width.unwrap_or(content + pad * 2.0), CONTROL_H);
+        let sense = if self.enabled { Sense::click() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(size, sense);
+        describe(&resp, egui::WidgetType::Button, self.enabled, self.label);
+        if !ui.is_rect_visible(rect) {
+            return resp;
+        }
+        let held = resp.is_pointer_button_down_on();
+        let hot = self.enabled && (resp.hovered() || held);
+        let (fill, line) = match self.kind {
+            _ if !self.enabled => (Color32::TRANSPARENT, if self.kind == Kind::Quiet { Color32::TRANSPARENT } else { p.line }),
+            Kind::Primary if held => (mix(p.signal, Color32::BLACK, 0.14), Color32::TRANSPARENT),
+            Kind::Primary if hot => (mix(p.signal, Color32::WHITE, 0.14), Color32::TRANSPARENT),
+            Kind::Primary => (p.signal, Color32::TRANSPARENT),
+            Kind::Quiet if hot => (if held { p.pressed } else { p.hover }, Color32::TRANSPARENT),
+            Kind::Quiet => (Color32::TRANSPARENT, Color32::TRANSPARENT),
+            _ if hot => (if held { p.pressed } else { p.hover }, p.text3),
+            _ => (Color32::TRANSPARENT, p.line),
+        };
+        ui.painter().rect(rect, Rounding::same(RADIUS), fill, Stroke::new(1.0_f32, line));
+        let mut x = rect.center().x - content * 0.5;
+        if let Some(icon) = self.icon {
+            let r = Rect::from_center_size(Pos2::new(x + 7.5, rect.center().y), Vec2::splat(15.0));
+            icons::paint_icon(ui.painter(), r, icon, text, 1.4);
+            x += icon_w;
+        }
+        ui.painter().galley(Pos2::new(x, rect.center().y - galley.size().y * 0.5), galley, text);
+        focus_ring(ui, p, &resp);
+        if self.enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+    }
+}
+
+/// A square button with only an icon. The name is what screen readers and the tooltip say.
+pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, name: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CONTROL_H), Sense::click());
+    describe(&resp, egui::WidgetType::Button, true, name);
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            p.pressed
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, Rounding::same(RADIUS), fill);
+        let color = if resp.hovered() { p.text } else { p.text2 };
+        icons::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, color, 1.4);
+        focus_ring(ui, p, &resp);
+    }
+    resp.on_hover_text(name)
+}
+
+/// On/off switch.
+pub fn switch(ui: &mut Ui, p: &Palette, name: &str, on: bool, enabled: bool) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), sense);
+    let (label, checked) = (name.to_string(), on);
+    resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, &label));
+    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    if ui.is_rect_visible(rect) {
+        let r = rect.height() * 0.5;
+        let (off, full) = if enabled { (p.pressed, p.signal) } else { (p.hover, mix(p.pressed, p.signal, 0.35)) };
+        let line = if on { Color32::TRANSPARENT } else { p.text3 };
+        ui.painter().rect(rect, Rounding::same(r), mix(off, full, t), Stroke::new(1.0_f32, line));
+        let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+        let knob = mix(p.text2, p.on_signal, t);
+        ui.painter().circle_filled(Pos2::new(x, rect.center().y), r - 5.0 + t, knob);
+        focus_ring(ui, p, &resp);
+    }
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// A row of options of which one is active.
+pub fn segments<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, value: &mut T, options: &[(T, String)]) {
+    let frame = egui::Frame::none().fill(p.hover).rounding(Rounding::same(RADIUS));
+    frame.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            for (option, label) in options {
+                let selected = value == option;
+                let color = if selected { p.text } else { p.text2 };
+                let galley = ui.painter().layout_no_wrap(label.clone(), theme::strong_font(ty::SMALL), color);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(galley.size().x + 24.0, CONTROL_H), Sense::click());
+                let (name, chosen) = (label.clone(), selected);
+                resp.widget_info(move || egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, &name));
+                if selected {
+                    ui.painter().rect(rect, Rounding::same(RADIUS), p.pressed, Stroke::new(1.0_f32, p.text3));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, Rounding::same(RADIUS), p.pressed);
+                }
+                ui.painter().galley(rect.center() - galley.size() * 0.5, galley, color);
+                focus_ring(ui, p, &resp);
+                if resp.clicked() {
+                    *value = *option;
+                }
+                resp.on_hover_cursor(CursorIcon::PointingHand);
+            }
+        });
     });
+}
+
+/// Draws the keyboard focus around a control.
+pub fn focus_ring(ui: &Ui, p: &Palette, resp: &Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(resp.rect.expand(2.0), Rounding::same(RADIUS + 2.0), Stroke::new(2.0_f32, p.signal));
+    }
+}
+
+fn describe(resp: &Response, kind: egui::WidgetType, enabled: bool, label: &str) {
+    let label = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(kind, enabled, &label));
+}
+
+/// A button that asks once more before it acts: the first click changes its label for four
+/// seconds, the second one counts.
+pub fn confirm_button(ui: &mut Ui, p: &Palette, id: &str, button: Button<'_>, sure: &str) -> bool {
+    let id = ui.id().with(("confirm", id));
+    let now = ui.input(|i| i.time);
+    let armed = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|until| now < until);
+    if !armed {
+        if button.show(ui, p).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, now + 4.0));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(4050));
+        }
+        return false;
+    }
+    let sure = Button { label: sure, width: button.width, icon: None, kind: Kind::Danger, enabled: button.enabled };
+    let clicked = sure.show(ui, p).clicked();
+    if clicked {
+        ui.data_mut(|d| d.remove::<f64>(id));
+    }
+    clicked
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fields
+// ------------------------------------------------------------------------------------------------
+
+/// Search field with a clear button. `focus` puts the cursor in it (Ctrl+F).
+pub fn search(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str, width: f32, focus: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, CONTROL_H), Sense::hover());
+    let field = Rect::from_min_max(rect.min + Vec2::new(30.0, 0.0), rect.max - Vec2::new(28.0, 0.0));
+    let edit = egui::TextEdit::singleline(value)
+        .hint_text(theme::text(hint, ty::SMALL, p.text3))
+        .font(theme::text_font(ty::SMALL))
+        .frame(false)
+        .margin(Margin::ZERO)
+        .vertical_align(Align::Center)
+        .desired_width(field.width());
+    // Reserve the background's place before the text is drawn over it.
+    let ground = ui.painter().add(Shape::Noop);
+    let resp = ui.put(field, edit);
+    if focus {
+        resp.request_focus();
+    }
+    let line = if resp.has_focus() { p.signal } else { p.line };
+    ui.painter().set(ground, egui::epaint::RectShape::new(rect, Rounding::same(RADIUS), p.surface, Stroke::new(1.0_f32, line)));
+    let glass = Rect::from_center_size(Pos2::new(rect.left() + 16.0, rect.center().y), Vec2::splat(14.0));
+    icons::paint_icon(ui.painter(), glass, Icon::Search, p.text3, 1.4);
+    if !value.is_empty() {
+        let r = Rect::from_center_size(Pos2::new(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
+        let clear = ui.interact(r, resp.id.with("clear"), Sense::click()).on_hover_text("Clear");
+        let color = if clear.hovered() { p.text } else { p.text3 };
+        icons::paint_icon(ui.painter(), r.shrink(5.0), Icon::Close, color, 1.4);
+        if clear.clicked() {
+            value.clear();
+        }
+    }
+}
+
+/// A slider with its value written out. Returns the response; `changed()` while dragging.
+pub fn slider(
+    ui: &mut Ui,
+    p: &Palette,
+    name: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    step: f64,
+    show: impl Fn(f64) -> String,
+) -> Response {
+    let label_w = 76.0;
+    let width = ui.available_width().clamp(120.0, 420.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, CONTROL_H), Sense::click_and_drag());
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + 7.0, rect.center().y - 2.0),
+        Pos2::new(rect.right() - label_w, rect.center().y + 2.0),
+    );
+    let (lo, hi) = (*range.start(), *range.end());
+    let mut next = *value;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let t = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+        next = lo + t * (hi - lo);
+    }
+    if resp.has_focus() {
+        // Keep the arrow keys for the slider instead of letting them move the focus.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() })
+        });
+        let steps = ui.input(|i| {
+            i.num_presses(egui::Key::ArrowRight) as f64 - i.num_presses(egui::Key::ArrowLeft) as f64
+        });
+        next += steps * step;
+    }
+    next = ((next / step).round() * step).clamp(lo, hi);
+    if (next - *value).abs() > step * 0.001 {
+        *value = next;
+        resp.mark_changed();
+    }
+    let (label, v) = (name.to_string(), *value);
+    resp.widget_info(move || egui::WidgetInfo::slider(true, v, &label));
+    if ui.is_rect_visible(rect) {
+        let x = egui::remap_clamp(*value, lo..=hi, track.left() as f64..=track.right() as f64) as f32;
+        ui.painter().rect_filled(track, Rounding::same(2.0), p.pressed);
+        ui.painter().rect_filled(track.with_max_x(x), Rounding::same(2.0), p.signal);
+        let r = if resp.hovered() || resp.dragged() { 8.0 } else { 7.0 };
+        ui.painter().circle(Pos2::new(x, track.center().y), r, p.signal, Stroke::new(2.0_f32, p.bg));
+        ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, show(*value), theme::din_font(ty::BODY), p.text);
+        focus_ring(ui, p, &resp);
+    }
+    resp.on_hover_cursor(CursorIcon::ResizeHorizontal)
+}
+
+/// Editor for a list of apps kept as "Discord, Spotify". Shows each as a removable tag and offers
+/// running apps while typing. Returns the new text when it changed.
+pub fn app_list(ui: &mut Ui, p: &Palette, id: &str, csv: &str, running: &[(String, String)]) -> Option<String> {
+    let mut names = parse_list(csv);
+    let mut changed = false;
+    let input_id = ui.make_persistent_id(("app-list", id));
+    let mut draft = ui.data_mut(|d| d.get_temp::<String>(input_id)).unwrap_or_default();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+        let mut remove = None;
+        for (i, name) in names.iter().enumerate() {
+            let title = title_of(name, running);
+            if tag(ui, p, &title, apps::is_protected_name(name)).clicked() {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            names.remove(i);
+            changed = true;
+        }
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut draft)
+                .id(input_id.with("edit"))
+                .hint_text(theme::text("Add an app", ty::SMALL, p.text3))
+                .font(theme::text_font(ty::SMALL))
+                .margin(Margin::symmetric(9.0, 6.0))
+                .desired_width(118.0),
+        );
+        let popup = input_id.with("popup");
+        if edit.gained_focus() {
+            ui.memory_mut(|m| m.open_popup(popup));
+        }
+        let typed = draft.trim().to_lowercase();
+        let hits: Vec<&(String, String)> = running
+            .iter()
+            .filter(|(file, title)| {
+                (title.to_lowercase().contains(&typed) || file.to_lowercase().contains(&typed))
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(file))
+            })
+            .take(7)
+            .collect();
+        let mut add = None;
+        // Enter takes the first match, or exactly what was typed when nothing running matches.
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !typed.is_empty() {
+            add = Some(hits.first().map_or_else(|| draft.trim().replace(',', " "), |h| h.0.clone()));
+        }
+        if !hits.is_empty() {
+            egui::popup_below_widget(ui, popup, &edit, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_min_width(210.0);
+                for (file, title) in hits {
+                    if Button::new(title).quiet().show(ui, p).clicked() {
+                        add = Some(file.clone());
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            });
+        }
+        if let Some(name) = add {
+            draft.clear();
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+                changed = true;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(input_id, draft));
+    changed.then(|| names.join(", "))
+}
+
+fn title_of(name: &str, running: &[(String, String)]) -> String {
+    let stem = |s: &str| s.to_lowercase().trim_end_matches(".exe").to_string();
+    running
+        .iter()
+        .find(|(file, _)| stem(file) == stem(name))
+        .map_or_else(|| name.trim_end_matches(".exe").to_string(), |(_, title)| title.clone())
+}
+
+fn tag(ui: &mut Ui, p: &Palette, title: &str, refused: bool) -> Response {
+    let color = if refused { p.warn } else { p.text };
+    let galley = ui.painter().layout_no_wrap(title.to_string(), theme::text_font(ty::SMALL), color);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 36.0, CONTROL_H), Sense::click());
+    describe(&resp, egui::WidgetType::Button, true, &format!("Remove {title}"));
+    ui.painter().rect_filled(rect, Rounding::same(RADIUS), if resp.hovered() { p.pressed } else { p.hover });
+    ui.painter().galley(Pos2::new(rect.left() + 11.0, rect.center().y - galley.size().y * 0.5), galley, color);
+    let x = Rect::from_center_size(Pos2::new(rect.right() - 13.0, rect.center().y), Vec2::splat(11.0));
+    icons::paint_icon(ui.painter(), x, Icon::Close, if resp.hovered() { p.text } else { p.text3 }, 1.3);
+    focus_ring(ui, p, &resp);
+    resp.on_hover_text(if refused { "RamIQ never touches this one. Click to remove it." } else { "Remove" })
+}
+
+// ------------------------------------------------------------------------------------------------
+// Layout
+// ------------------------------------------------------------------------------------------------
+
+pub fn line(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.line));
+}
+
+/// One setting: title and explanation on the left, the control on the right.
+pub fn setting(ui: &mut Ui, p: &Palette, title: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        let text_w = (ui.available_width() - 70.0).max(160.0);
+        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(theme::strong(title, ty::BODY, p.text));
+            if !detail.is_empty() {
+                ui.label(theme::text(detail, ty::SMALL, p.text3));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Min), control);
+    });
+}
+
+/// Text cut to one line with an ellipsis, plus its position helper.
+pub fn one_line(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(8.0));
+    ui.fonts(|f| f.layout_job(job))
+}
+
+/// Quiet centred message for an empty list.
+pub fn empty(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.add_space(sp::XL);
+    ui.vertical_centered(|ui| ui.label(theme::text(text, ty::BODY, p.text3)));
     ui.add_space(sp::XL);
 }
 
-/// A titled block of content. No frame: the heading and the space around it are the structure.
-pub fn section(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    title: &str,
-    subtitle: Option<&str>,
-    body: impl FnOnce(&mut Ui),
-) {
-    ui.label(theme::semibold(title, ty::HEADING, p.text));
-    if let Some(sub) = subtitle {
-        ui.add_space(2.0);
-        ui.label(theme::body(sub, ty::SMALL, p.text3));
-    }
-    ui.add_space(sp::MD);
-    body(ui);
+/// Shown while the first scan is running.
+pub fn loading(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add_space(sp::XXL);
-}
-
-/// Raised surface for the one thing a page is about (the Home hero).
-pub fn surface(ui: &mut Ui, p: &ThemePalette, body: impl FnOnce(&mut Ui)) {
-    egui::Frame::none()
-        .fill(p.surface)
-        .stroke(if p.is_light {
-            Stroke::new(1.0_f32, p.hairline)
-        } else {
-            Stroke::NONE
-        })
-        .rounding(Rounding::same(RADIUS_SURFACE))
-        .inner_margin(Margin::same(sp::XL))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            body(ui);
-        });
-}
-
-/// Full-width 1px separator.
-pub fn hairline(ui: &mut Ui, p: &ThemePalette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.hairline));
-    }
-}
-
-/// One settings line: title and description on the left, a control on the right.
-/// The description wraps inside the left column so it never collides with the control.
-pub fn setting_row(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    title: &str,
-    description: &str,
-    control: impl FnOnce(&mut Ui),
-) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(44.0);
-        let text_w = (ui.available_width() - 200.0).max(220.0);
-        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(text_w);
-            ui.label(theme::body(title, ty::BODY, p.text));
-            if !description.is_empty() {
-                ui.label(theme::body(description, ty::SMALL, p.text3));
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    ui.vertical_centered(|ui| {
+        ui.add(egui::Spinner::new().size(20.0).color(p.signal));
+        ui.label(theme::text(text, ty::BODY, p.text3));
     });
 }
 
-// ---------------------------------------------------------------------------------------------
-// Controls
-// ---------------------------------------------------------------------------------------------
-
-/// Filled `signal` button for the single most important action on a page.
-pub fn primary_button(ui: &mut Ui, p: &ThemePalette, icon: Option<Icon>, label: &str, height: f32) -> Response {
-    button_impl(ui, p, icon, label, height, ButtonKind::Primary)
-}
-
-/// Quiet outlined button for everything else.
-pub fn button(ui: &mut Ui, p: &ThemePalette, icon: Option<Icon>, label: &str, height: f32) -> Response {
-    button_impl(ui, p, icon, label, height, ButtonKind::Secondary)
-}
-
-/// Borderless text button for low-emphasis actions ("Dismiss", "Show all").
-pub fn ghost_button(ui: &mut Ui, p: &ThemePalette, label: &str) -> Response {
-    button_impl(ui, p, None, label, 26.0, ButtonKind::Ghost)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ButtonKind {
-    Primary,
-    Secondary,
-    Ghost,
-}
-
-fn button_impl(ui: &mut Ui, p: &ThemePalette, icon: Option<Icon>, label: &str, height: f32, kind: ButtonKind) -> Response {
-    let text_color = match kind {
-        ButtonKind::Primary => p.on_signal,
-        ButtonKind::Secondary => p.text,
-        ButtonKind::Ghost => p.text2,
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), theme::semibold_font(ty::SMALL), text_color);
-    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
-    let pad = if kind == ButtonKind::Ghost { sp::SM } else { sp::MD };
-    let size = Vec2::new(galley.size().x + icon_w + pad * 2.0, height.max(24.0));
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let pressed = resp.is_pointer_button_down_on();
-        let hovered = resp.hovered();
-        let (fill, stroke) = match kind {
-            ButtonKind::Primary => {
-                let fill = if pressed {
-                    theme::lerp_color(p.signal, Color32::BLACK, 0.12)
-                } else if hovered {
-                    theme::lerp_color(p.signal, Color32::WHITE, if p.is_light { 0.08 } else { 0.12 })
-                } else {
-                    p.signal
-                };
-                (fill, Stroke::NONE)
-            }
-            ButtonKind::Secondary => {
-                let fill = if pressed {
-                    p.selected
-                } else if hovered {
-                    p.hover
-                } else {
-                    Color32::TRANSPARENT
-                };
-                (fill, Stroke::new(1.0_f32, p.hairline))
-            }
-            ButtonKind::Ghost => (if hovered { p.hover } else { Color32::TRANSPARENT }, Stroke::NONE),
-        };
-        ui.painter().rect(rect, Rounding::same(RADIUS_CONTROL), fill, stroke);
-
-        let mut x = rect.center().x - (galley.size().x + icon_w) * 0.5;
-        if let Some(ic) = icon {
-            let r = Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(14.0));
-            icons::paint_icon(ui.painter(), r, ic, text_color, 1.4);
-            x += icon_w;
-        }
-        let pos = Pos2::new(x, rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(pos, galley, text_color);
-    }
-    resp
-}
-
-/// Square icon-only button for chrome (title bar, sidebar footer).
-pub fn icon_button(ui: &mut Ui, p: &ThemePalette, icon: Icon, size: Vec2, danger: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        let fill = if hovered && danger {
-            p.crit
-        } else if resp.is_pointer_button_down_on() {
-            p.selected
-        } else if hovered {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, Rounding::same(RADIUS_CONTROL), fill);
-        let col = if hovered && danger {
-            Color32::WHITE
-        } else if hovered {
-            p.text
-        } else {
-            p.text2
-        };
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
-        icons::paint_icon(ui.painter(), icon_rect, icon, col, 1.3);
-    }
-    resp
-}
-
-/// Animated on/off switch (36 x 20).
-pub fn toggle(ui: &mut Ui, p: &ThemePalette, id_salt: impl std::hash::Hash, value: &mut bool) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if resp.clicked() {
-        *value = !*value;
-        resp.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_responsive(ui.make_persistent_id(id_salt), *value);
-    if ui.is_rect_visible(rect) {
-        let radius = rect.height() * 0.5;
-        ui.painter()
-            .rect_filled(rect, Rounding::same(radius), theme::lerp_color(p.track, p.signal, t));
-        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        let knob = if p.is_light || t > 0.5 { Color32::WHITE } else { p.text2 };
-        ui.painter()
-            .circle_filled(Pos2::new(knob_x, rect.center().y), radius - 3.0, knob);
-    }
-    resp
-}
-
-/// Segmented text tab used for list filters and sort order.
-pub fn chip(ui: &mut Ui, p: &ThemePalette, label: &str, selected: bool) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), theme::semibold_font(ty::SMALL), p.text);
-    let size = Vec2::new(galley.size().x + sp::MD * 2.0, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if ui.is_rect_visible(rect) {
-        let fill = if selected {
-            p.selected
-        } else if resp.hovered() {
-            p.hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, Rounding::same(RADIUS_CONTROL), fill);
-        let col = if selected {
-            p.text
-        } else if resp.hovered() {
-            p.text2
-        } else {
-            p.text3
-        };
-        ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, theme::semibold_font(ty::SMALL), col);
-    }
-    resp
-}
-
-/// Small coloured status label (no border, soft tint).
-pub fn badge(ui: &mut Ui, p: &ThemePalette, text: &str, color: Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), theme::semibold_font(ty::CAPTION), color);
-    let size = galley.size() + Vec2::new(sp::SM * 2.0, 6.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, Rounding::same(4.0), p.tint(color));
-        ui.painter().galley(rect.min + Vec2::new(sp::SM, 3.0), galley, color);
-    }
-}
-
-/// Search field with a magnifier glyph.
-pub fn search_input(ui: &mut Ui, p: &ThemePalette, text: &mut String, hint: &str, width: f32) {
-    egui::Frame::none()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.hairline))
-        .rounding(Rounding::same(RADIUS_CONTROL))
-        .inner_margin(Margin::symmetric(sp::SM + 2.0, 5.0))
-        .show(ui, |ui| {
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = sp::SM;
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                icons::paint_icon(ui.painter(), r, Icon::Search, p.text3, 1.3);
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text(theme::body(hint, ty::SMALL, p.text3))
-                        .font(egui::FontId::proportional(ty::SMALL))
-                        .frame(false)
-                        .desired_width((width - 30.0).max(60.0)),
-                );
-            });
-        });
-}
-
-/// `(?)` glyph that explains a term on hover: plain words first, the technical name second.
-pub fn info_tip(ui: &mut Ui, p: &ThemePalette, plain: &str, technical: &str) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let col = if resp.hovered() { p.text } else { p.text3 };
-        icons::paint_icon(ui.painter(), rect, Icon::Help, col, 1.1);
-    }
-    resp.on_hover_ui(|ui| {
-        ui.label(theme::body(plain, ty::SMALL, p.text));
-        if !technical.is_empty() {
-            ui.add_space(sp::XS);
-            ui.label(theme::body(technical, ty::CAPTION, p.text3));
-        }
-    });
-}
-
-/// Dismissible message strip (status after an action). Returns true when dismissed.
-pub fn banner(ui: &mut Ui, p: &ThemePalette, color: Color32, icon: Icon, message: &str) -> bool {
-    let mut dismissed = false;
-    egui::Frame::none()
-        .fill(p.tint(color))
-        .rounding(Rounding::same(RADIUS_CONTROL))
-        .inner_margin(Margin::symmetric(sp::MD, 6.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                icons::paint_icon(ui.painter(), r, icon, color, 1.5);
-                let text_w = (ui.available_width() - 90.0).max(120.0);
-                ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_max_width(text_w);
-                    ui.label(theme::body(message, ty::SMALL, p.text));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ghost_button(ui, p, "Dismiss").clicked() {
-                        dismissed = true;
-                    }
-                });
-            });
-        });
-    dismissed
-}
-
-// ---------------------------------------------------------------------------------------------
-// Data visualisation
-// ---------------------------------------------------------------------------------------------
-
-/// One slice of a composition bar.
-pub struct Segment<'a> {
-    pub label: &'a str,
-    pub bytes: u64,
-    pub color: Color32,
-    /// One plain sentence shown on hover.
-    pub explain: &'a str,
-}
-
-/// Horizontal stacked bar whose slice widths are exact proportions of `total` (no slice
-/// absorbs rounding slack). Hovering a slice dims the others and shows its size, share and
-/// meaning. `marker` draws a tick at a fraction of the width (where "available" stood before
-/// the last clean).
-pub fn composition_bar(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    segments: &[Segment<'_>],
-    total: u64,
-    marker: Option<f32>,
-    height: f32,
-) {
-    let width = ui.available_width().max(120.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let total_f = total.max(1) as f32;
-
-    // Slice rects are computed once and reused for painting and hit-testing.
-    let mut slices: Vec<(Rect, usize)> = Vec::with_capacity(segments.len());
-    let mut x = rect.left();
-    for (i, s) in segments.iter().enumerate() {
-        let w = rect.width() * (s.bytes as f32 / total_f).clamp(0.0, 1.0);
-        if w >= 0.5 {
-            slices.push((Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + w, rect.bottom())), i));
-        }
-        x += w;
-    }
-    let hovered_idx = resp
-        .hover_pos()
-        .and_then(|pos| slices.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i));
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let r = 4.0;
-        painter.rect_filled(rect, Rounding::same(r), p.track);
-        let last = slices.len().saturating_sub(1);
-        for (n, (sr, i)) in slices.iter().enumerate() {
-            // Only the bar's outer ends are rounded; inner joins are square with a 2px gap.
-            let reaches_end = sr.right() >= rect.right() - 0.5;
-            let rounding = Rounding {
-                nw: if n == 0 { r } else { 0.0 },
-                sw: if n == 0 { r } else { 0.0 },
-                ne: if n == last && reaches_end { r } else { 0.0 },
-                se: if n == last && reaches_end { r } else { 0.0 },
-            };
-            let mut draw = *sr;
-            if n != last {
-                draw.max.x = (draw.max.x - 2.0).max(draw.min.x + 0.5);
-            }
-            let mut col = segments[*i].color;
-            if hovered_idx.is_some_and(|h| h != *i) {
-                col = theme::lerp_color(col, p.track, 0.6);
-            }
-            painter.rect_filled(draw, rounding, col);
-        }
-        if let Some(m) = marker {
-            let mx = rect.left() + rect.width() * m.clamp(0.0, 1.0);
-            painter.vline(mx, (rect.top() - 4.0)..=(rect.bottom() + 4.0), Stroke::new(2.0_f32, p.text));
-        }
-    }
-
-    if let Some(i) = hovered_idx {
-        let s = &segments[i];
-        resp.on_hover_ui_at_pointer(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::semibold(s.label, ty::SMALL, p.text));
-                ui.label(theme::num(format::fmt_bytes(s.bytes), ty::SMALL, p.text));
-                ui.label(theme::body(format!("{:.0}%", s.bytes as f32 / total_f * 100.0), ty::SMALL, p.text3));
-            });
-            ui.label(theme::body(s.explain, ty::SMALL, p.text2));
-        });
-    }
-
-    // Legend: colour key, label and value, wrapping on narrow windows.
-    ui.add_space(sp::MD);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(sp::XL, sp::XS);
-        for s in segments {
-            // egui cannot know a nested row's width before laying it out, so it never wraps
-            // one; measure the item ourselves and break the line when it would not fit.
-            let value = format::fmt_bytes(s.bytes);
-            let font = egui::FontId::proportional(ty::SMALL);
-            let text_w = ui.fonts(|f| {
-                f.layout_no_wrap(s.label.to_string(), font.clone(), p.text2).size().x
-                    + f.layout_no_wrap(value.clone(), font.clone(), p.text).size().x
-            });
-            // Swatch + two 6px gaps + text, plus the 24px gap egui inserts before every item
-            // after the first in a row.
-            let item_w = 8.0 + 6.0 + text_w + 6.0 + 2.0 + sp::XL;
-            if ui.available_size_before_wrap().x < item_w {
-                ui.end_row();
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (sw, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                ui.painter().rect_filled(sw, Rounding::same(2.0), s.color);
-                ui.label(theme::body(s.label, ty::SMALL, p.text2));
-                ui.label(theme::num(value, ty::SMALL, p.text));
-            });
-        }
-    });
-}
-
-/// Area chart of a byte series sampled every `step_secs` (oldest first), with an
-/// auto-scaled y-axis on a 1-2-5 GB grid and a hover crosshair that snaps to samples.
-/// `reference` draws a dashed horizontal line with a label (the Auto-Pilot trigger level).
-pub fn area_chart(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    values: &[u64],
-    step_secs: u32,
-    reference: Option<(u64, &str)>,
-    color: Color32,
-    height: f32,
-) {
-    let width = ui.available_width().max(160.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    if values.len() < 2 || !ui.is_rect_visible(rect) {
+/// Small line chart without axes, from 0 to a little above its highest value.
+pub fn sparkline(ui: &mut Ui, p: &Palette, values: impl ExactSizeIterator<Item = u64>, slots: usize, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let values: Vec<u64> = values.collect();
+    let top = values.iter().copied().max().unwrap_or(0) as f32 * 1.15;
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, p.line));
+    if values.len() < 2 || top <= 0.0 {
         return;
     }
-
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let axis_w = 44.0;
-    // 8px headroom so the top gridline label is not clipped.
-    let plot = Rect::from_min_max(rect.min + Vec2::new(0.0, 8.0), Pos2::new(rect.right() - axis_w, rect.bottom() - 16.0));
-
-    // Y range: the data's min..max (plus the reference line) padded to the grid step, so a
-    // 200 MB wobble is visible instead of flattening against a 0-100% axis.
-    let mut lo = values.iter().copied().min().unwrap_or(0) as f64 / GB;
-    let mut hi = values.iter().copied().max().unwrap_or(0) as f64 / GB;
-    if let Some((v, _)) = reference {
-        lo = lo.min(v as f64 / GB);
-        hi = hi.max(v as f64 / GB);
-    }
-    let step = nice_step((hi - lo).max(0.25) / 3.0);
-    let y0 = (((lo - step * 0.5) / step).floor() * step).max(0.0);
-    let y1 = ((hi + step * 0.5) / step).ceil() * step;
-    let to_y = |gb: f64| plot.bottom() - ((gb - y0) / (y1 - y0)) as f32 * plot.height();
-
-    let painter = ui.painter_at(rect);
-    let caption = egui::FontId::proportional(ty::CAPTION);
-
-    let mut g = y0;
-    while g <= y1 + 1e-6 {
-        let y = to_y(g);
-        painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, p.hairline));
-        painter.text(Pos2::new(rect.right(), y), Align2::RIGHT_CENTER, format!("{} GB", trim_float(g)), caption.clone(), p.text3);
-        g += step;
-    }
-
+    // The newest value sits at the right edge, whatever the number of values so far.
+    let dx = rect.width() / (slots.max(2) - 1) as f32;
     let n = values.len();
-    let span_secs = (n as u32 - 1) * step_secs;
-    painter.text(Pos2::new(plot.left(), rect.bottom()), Align2::LEFT_BOTTOM, format!("{} ago", format_ago(span_secs)), caption.clone(), p.text3);
-    painter.text(Pos2::new(plot.right(), rect.bottom()), Align2::RIGHT_BOTTOM, "now", caption.clone(), p.text3);
-
-    let pts: Vec<Pos2> = values
+    let points: Vec<Pos2> = values
         .iter()
         .enumerate()
-        .map(|(i, &v)| Pos2::new(plot.left() + i as f32 / (n - 1) as f32 * plot.width(), to_y(v as f64 / GB)))
+        .map(|(i, v)| Pos2::new(rect.right() - (n - 1 - i) as f32 * dx, rect.bottom() - *v as f32 / top * height))
         .collect();
+    area(ui.painter(), &points, rect.bottom(), p.signal);
+}
 
-    // Area fill: vertical gradient from the line down to the plot floor.
-    let mut mesh = Mesh::default();
-    let top = with_alpha(color, if p.is_light { 46 } else { 56 });
-    let bottom = with_alpha(color, 0);
-    for (i, pt) in pts.iter().enumerate() {
-        mesh.colored_vertex(*pt, top);
-        mesh.colored_vertex(Pos2::new(pt.x, plot.bottom()), bottom);
-        if i + 1 < n {
-            let k = (i * 2) as u32;
+/// Fills the area under a line and draws the line over it.
+pub fn area(painter: &egui::Painter, points: &[Pos2], floor: f32, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let bottom = theme::with_alpha(color, 6);
+    // The shade belongs to the height, not to the point, or every step would show as a stripe.
+    let peak = points.iter().map(|pt| floor - pt.y).fold(1.0, f32::max);
+    for (i, pt) in points.iter().enumerate() {
+        mesh.colored_vertex(*pt, theme::with_alpha(color, 6 + ((floor - pt.y) / peak * 66.0) as u8));
+        mesh.colored_vertex(Pos2::new(pt.x, floor), bottom);
+        if i + 1 < points.len() {
+            let k = i as u32 * 2;
             mesh.add_triangle(k, k + 1, k + 2);
             mesh.add_triangle(k + 1, k + 3, k + 2);
         }
     }
     painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(pts.clone(), Stroke::new(1.5_f32, color)));
-
-    if let Some((v, label)) = reference {
-        let y = to_y(v as f64 / GB);
-        painter.extend(Shape::dashed_line(
-            &[Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0_f32, p.warn),
-            4.0,
-            4.0,
-        ));
-        painter.text(Pos2::new(plot.left() + 4.0, y - 3.0), Align2::LEFT_BOTTOM, label, caption, p.warn);
-    }
-
-    if let Some(pos) = resp.hover_pos() {
-        if plot.x_range().contains(pos.x) {
-            let i = ((((pos.x - plot.left()) / plot.width()) * (n - 1) as f32).round() as usize).min(n - 1);
-            let pt = pts[i];
-            painter.vline(pt.x, plot.y_range(), Stroke::new(1.0_f32, p.text3));
-            painter.circle(pt, 3.5, p.bg, Stroke::new(2.0_f32, color));
-            let ago = (n - 1 - i) as u32 * step_secs;
-            let when = if ago == 0 { "now".to_string() } else { format!("{} ago", format_ago(ago)) };
-            resp.on_hover_ui_at_pointer(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::num(format::fmt_bytes(values[i]), ty::SMALL, p.text));
-                    ui.label(theme::body(when, ty::SMALL, p.text3));
-                });
-            });
-        }
-    }
+    painter.add(Shape::line(points.to_vec(), Stroke::new(1.6_f32, color)));
 }
 
-/// Rounds a raw step to 1, 2 or 5 times a power of ten (gridline spacing).
-fn nice_step(raw: f64) -> f64 {
-    let base = 10f64.powf(raw.log10().floor());
-    let f = raw / base;
-    let nice = if f <= 1.0 {
-        1.0
-    } else if f <= 2.0 {
-        2.0
-    } else if f <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
-    nice * base
+/// Heading of a group on a page.
+pub fn heading(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.label(theme::din(text, ty::TITLE, p.text));
+    ui.add_space(sp::XS);
 }
 
-fn trim_float(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-6 {
-        format!("{}", v.round() as i64)
-    } else {
-        format!("{v:.1}")
+/// Two columns on a wide window, one below the other on a narrow one.
+pub fn two_columns<T>(ui: &mut Ui, state: &mut T, left: impl FnOnce(&mut T, &mut Ui), right: impl FnOnce(&mut T, &mut Ui)) {
+    let width = ui.available_width();
+    if width < 860.0 {
+        left(state, ui);
+        ui.add_space(sp::XXL);
+        right(state, ui);
+        return;
     }
+    let column = (width - sp::XXL * 1.5) * 0.5;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = sp::XXL * 1.5;
+        ui.allocate_ui_with_layout(Vec2::new(column, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(column);
+            ui.spacing_mut().item_spacing.x = sp::SM;
+            left(state, ui);
+        });
+        ui.allocate_ui_with_layout(Vec2::new(column, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(column);
+            ui.spacing_mut().item_spacing.x = sp::SM;
+            right(state, ui);
+        });
+    });
 }
 
-fn format_ago(secs: u32) -> String {
-    match (secs / 60, secs % 60) {
-        (0, s) => format!("{s} s"),
-        (m, 0) => format!("{m} min"),
-        (m, s) => format!("{m} min {s} s"),
+/// The icon of a program, or its first letter on a chip when it has none.
+pub fn app_icon(ui: &Ui, p: &Palette, rect: Rect, face: Option<&super::Face>, title: &str) {
+    if let Some(tex) = face.and_then(|f| f.icon.as_ref()) {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        return;
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Semantics
-// ---------------------------------------------------------------------------------------------
-
-/// Status colour from commit pressure (commit charge vs commit limit). That ratio predicts
-/// "out of memory" errors and heavy paging; used% alone does not.
-pub fn pressure_color(commit_pct: f64, p: &ThemePalette) -> Color32 {
-    if commit_pct >= 90.0 {
-        p.crit
-    } else if commit_pct >= 75.0 {
-        p.warn
-    } else {
-        p.good
-    }
-}
-
-/// Translates raw Windows executable names into plain-English app names.
-pub fn friendly_app_name(exe_name: &str) -> (String, bool) {
-    let trimmed = exe_name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-
-    let mapped = match stem {
-        "brave" => Some("Brave Browser"),
-        "chrome" => Some("Google Chrome"),
-        "msedge" | "msedgewebview2" => Some("Microsoft Edge"),
-        "firefox" => Some("Mozilla Firefox"),
-        "zen" => Some("Zen Browser"),
-        "opera" => Some("Opera Browser"),
-        "vivaldi" => Some("Vivaldi Browser"),
-        "code" => Some("VS Code"),
-        "cursor" => Some("Cursor Editor"),
-        "antigravity" => Some("Antigravity"),
-        "claude" => Some("Claude Desktop"),
-        "discord" => Some("Discord"),
-        "spotify" => Some("Spotify"),
-        "slack" => Some("Slack"),
-        "teams" | "ms-teams" => Some("Microsoft Teams"),
-        "whatsapp" | "whatsapp.root" => Some("WhatsApp"),
-        "telegram" => Some("Telegram"),
-        "notion" => Some("Notion"),
-        "obsidian" => Some("Obsidian"),
-        "steam" | "steamwebhelper" => Some("Steam"),
-        "epicgameslauncher" | "epicwebhelper" => Some("Epic Games"),
-        "localsend_app" | "localsend" => Some("LocalSend"),
-        "ollama" | "ollama app" => Some("Ollama AI"),
-        "figma" | "figma_agent" => Some("Figma"),
-        "blender" => Some("Blender"),
-        "vlc" => Some("VLC Media Player"),
-        "qbittorrent" => Some("qBittorrent"),
-        "winword" => Some("Microsoft Word"),
-        "excel" => Some("Microsoft Excel"),
-        "powerpnt" => Some("Microsoft PowerPoint"),
-        "onenote" => Some("Microsoft OneNote"),
-        "windowsterminal" => Some("Windows Terminal"),
-        "powershell" | "pwsh" => Some("PowerShell"),
-        "python" | "python3" => Some("Python"),
-        "node" => Some("Node.js"),
-        "rust-analyzer" => Some("Rust Analyzer"),
-        "cargo" => Some("Rust Cargo"),
-        "explorer" => Some("Windows Explorer"),
-        "msmpeng" => Some("Windows Defender Antivirus"),
-        "securityhealthservice" | "securityhealthsystray" => Some("Windows Security"),
-        "memcompression" | "memory compression" => Some("Memory Compression"),
-        "dwm" => Some("Desktop Window Manager"),
-        "svchost" => Some("Windows Services Host"),
-        "searchhost" | "searchindexer" => Some("Windows Search"),
-        "shellexperiencehost" | "startmenuexperiencehost" => Some("Windows Start & Shell"),
-        "widgets" | "widgetservice" => Some("Windows Widgets"),
-        "vmmem" | "vmmemwsl" | "docker desktop" => Some("WSL2 / Docker VM"),
-        "nvidia container" | "nvcontainer" => Some("NVIDIA Container"),
-        "warp-svc" | "cloudflare warp" => Some("Cloudflare WARP"),
-        "mullvad-vpn" | "mullvad-daemon" => Some("Mullvad VPN"),
-        "armourycrate" | "armourycrate.usersessionhelper" => Some("ASUS Armoury Crate"),
-        "ramiq" => Some("RamIQ"),
-        _ => None,
-    };
-
-    if let Some(name) = mapped {
-        return (name.to_string(), true);
-    }
-
-    let raw_stem = trimmed
-        .strip_suffix(".exe")
-        .or_else(|| trimmed.strip_suffix(".EXE"))
-        .unwrap_or(trimmed);
-    let mut chars = raw_stem.chars();
-    let pretty = match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => trimmed.to_string(),
-    };
-    (pretty, false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_common_executables_to_friendly_names() {
-        assert_eq!(friendly_app_name("brave.exe"), ("Brave Browser".to_string(), true));
-        assert_eq!(friendly_app_name("MsMpEng.exe"), ("Windows Defender Antivirus".to_string(), true));
-        assert_eq!(friendly_app_name("MemCompression"), ("Memory Compression".to_string(), true));
-        assert_eq!(friendly_app_name("customtool.exe"), ("Customtool".to_string(), false));
-    }
-
-    #[test]
-    fn nice_steps_follow_the_1_2_5_series() {
-        assert_eq!(nice_step(0.3), 0.5);
-        assert_eq!(nice_step(0.12), 0.2);
-        assert_eq!(nice_step(0.9), 1.0);
-        assert_eq!(nice_step(3.0), 5.0);
-    }
-
-    #[test]
-    fn ago_labels_read_naturally() {
-        assert_eq!(format_ago(30), "30 s");
-        assert_eq!(format_ago(120), "2 min");
-        assert_eq!(format_ago(90), "1 min 30 s");
-    }
+    ui.painter().rect_filled(rect, Rounding::same(3.0), p.pressed);
+    let letter: String = title.chars().find(|c| c.is_alphanumeric()).into_iter().flat_map(char::to_uppercase).collect();
+    let font = theme::din_font(rect.height() * 0.58);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, letter, font, p.text2);
 }

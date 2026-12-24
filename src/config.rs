@@ -1,53 +1,63 @@
-//! Persistent user settings stored in `%LOCALAPPDATA%\ramiq\config.json`.
+//! Settings, kept in `%LOCALAPPDATA%\ramiq\config.json`.
 //!
-//! Why we persist settings:
-//! When Windows launches `ramiq.exe --tray` at startup, the app immediately loads
-//! the user's chosen watchdog threshold, Standby Guard, Auto-Eco watchlist, and theme.
+//! Every field added after the first release has a `serde` default, so settings files written by
+//! an older RamIQ keep loading. Unknown fields (from a newer or older version) are ignored.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use crate::store;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Whether the threshold-based background watchdog is active
+    /// Auto-Pilot on or off as a whole.
     pub watchdog_enabled: bool,
-    /// Only reclaim memory when available physical RAM drops below this many GB
+    /// Auto-Pilot steps in when less than this many GB are available.
     pub min_free_gb: f32,
-    /// Polling interval in seconds while watchdog is running
+    /// Seconds between two checks.
     pub interval_sec: u64,
-    /// Minimum cooldown between automatic trims so SSDs are never thrashed
+    /// Seconds to wait after a clean before the next one.
     pub cooldown_sec: u64,
-    /// Purge Windows Standby List when triggered (requires Admin)
+    /// When stepping in: merge identical pages and empty the least useful cache (needs admin).
     pub purge_standby: bool,
-    /// Optional comma-separated idle app names to trim when triggered (e.g. "Discord, Spotify")
+    /// When stepping in: trim only these apps ("Discord, Spotify").
     pub trim_targets_csv: String,
-    /// Clicking window Close (X) minimizes to System Tray instead of quitting
+    /// The close button keeps RamIQ in the tray instead of quitting.
     pub minimize_to_tray_on_close: bool,
-    /// Selected UI theme key ("dark" or "paper")
+    /// "dark" or "light" ("paper" in old files).
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Whether the left navigation sidebar is collapsed to compact icon-only mode
-    #[serde(default)]
-    pub sidebar_compact: bool,
 
-    /// Shrink safe non-foreground background apps automatically when available RAM drops below
-    /// `min_free_gb`. Off by default since v0.4: trimmed memory faults straight back in (see
-    /// `TrimOptions::smart_quick_clean`). Existing configs keep whatever the user chose.
+    /// When stepping in: trim every background app. Off by default since v0.4, because trimmed
+    /// apps read their memory straight back in (see `trim.rs`).
     #[serde(default)]
     pub auto_shrink_background: bool,
-    /// Standby List Guard (ISLC-style): sweeps standby cache if standby >= `standby_guard_mb`
-    /// while truly free/zero RAM < `standby_min_free_mb` (requires Admin)
+    /// Empty the cache when it is at least `standby_guard_mb` while truly free memory is under
+    /// `standby_min_free_mb` (needs admin).
     #[serde(default)]
     pub standby_guard_enabled: bool,
     #[serde(default = "default_standby_guard_mb")]
     pub standby_guard_mb: u32,
     #[serde(default = "default_standby_min_free_mb")]
     pub standby_min_free_mb: u32,
-    /// Comma-separated background apps to keep in Windows Efficiency Mode (EcoQoS + Low RAM Priority)
+    /// Apps kept in Windows Efficiency mode while they are in the background.
     #[serde(default)]
     pub auto_eco_apps_csv: String,
+    /// Show a Windows notification when memory runs low.
+    #[serde(default)]
+    pub notify_low_memory: bool,
+    /// The window as it was last closed.
+    #[serde(default)]
+    pub window: Option<WindowSize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
 }
 
 fn default_theme() -> String {
@@ -73,58 +83,79 @@ impl Default for AppConfig {
             trim_targets_csv: String::new(),
             minimize_to_tray_on_close: true,
             theme: default_theme(),
-            sidebar_compact: false,
             auto_shrink_background: false,
             standby_guard_enabled: false,
             standby_guard_mb: default_standby_guard_mb(),
             standby_min_free_mb: default_standby_min_free_mb(),
             auto_eco_apps_csv: String::new(),
+            notify_low_memory: false,
+            window: None,
         }
     }
 }
 
 impl AppConfig {
-    /// Parses the comma-separated target list into clean process name strings.
     pub fn parsed_targets(&self) -> Vec<String> {
-        parse_csv_list(&self.trim_targets_csv)
+        parse_list(&self.trim_targets_csv)
     }
 
-    /// Parses the comma-separated Auto-Eco watchlist into clean process name strings.
     pub fn parsed_eco_targets(&self) -> Vec<String> {
-        parse_csv_list(&self.auto_eco_apps_csv)
+        parse_list(&self.auto_eco_apps_csv)
+    }
+
+    /// Whether Auto-Pilot has anything it could do when memory runs short. It can be switched on
+    /// and still be powerless: without admin rights only trimming apps is possible.
+    pub fn can_step_in(&self, is_admin: bool) -> bool {
+        self.auto_shrink_background
+            || !self.parsed_targets().is_empty()
+            || (is_admin && (self.purge_standby || self.standby_guard_enabled))
     }
 }
 
-fn parse_csv_list(csv: &str) -> Vec<String> {
-    csv.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Splits "Discord, Spotify" into names.
+pub fn parse_list(csv: &str) -> Vec<String> {
+    csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
-pub fn config_path() -> Result<PathBuf, String> {
-    let base = std::env::var("LOCALAPPDATA")
-        .map_err(|_| "LOCALAPPDATA environment variable is missing".to_string())?;
-    let dir = PathBuf::from(base).join("ramiq");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
-    Ok(dir.join("config.json"))
+fn config_path() -> Result<PathBuf, String> {
+    Ok(store::data_dir()?.join("config.json"))
 }
 
-pub fn load_config() -> AppConfig {
-    let Ok(path) = config_path() else {
-        return AppConfig::default();
+/// Loads the settings. The second value is a warning for the user when they could not be read:
+/// starting with default settings must never happen silently.
+pub fn load_config() -> (AppConfig, Option<String>) {
+    match config_path() {
+        Ok(path) => load_from(&path),
+        Err(e) => (AppConfig::default(), Some(format!("Settings cannot be saved. {e}"))),
+    }
+}
+
+fn load_from(path: &Path) -> (AppConfig, Option<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        // First start: defaults are correct and there is nothing to report.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (AppConfig::default(), None),
+        Err(e) => {
+            return (AppConfig::default(), Some(format!("Your settings could not be read, so RamIQ uses its defaults. {e}")))
+        }
     };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AppConfig::default();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+        Ok(cfg) => (cfg, None),
+        Err(e) => {
+            // Keep the damaged file: the next save would otherwise wipe out what was in it.
+            let kept = path.with_file_name("config.broken.json");
+            let note = match fs::copy(path, &kept) {
+                Ok(_) => format!("The old file is kept as {}.", kept.display()),
+                Err(copy) => format!("The old file could not be copied: {copy}."),
+            };
+            (AppConfig::default(), Some(format!("Your settings file is damaged, so RamIQ uses its defaults. {note} ({e})")))
+        }
+    }
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
-    let path = config_path()?;
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Failed to save settings: {e}"))?;
+    store::write_atomic(&config_path()?, &json)
 }
 
 #[cfg(test)]
@@ -132,40 +163,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_legacy_config_without_new_fields() {
-        let legacy_json = r#"{
-            "watchdog_enabled": false,
-            "min_free_gb": 3.0,
-            "interval_sec": 45,
-            "cooldown_sec": 180,
-            "purge_standby": true,
-            "trim_targets_csv": "Discord, Spotify",
-            "minimize_to_tray_on_close": true
-        }"#;
-        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy config must parse");
-        assert!(!cfg.watchdog_enabled);
-        assert_eq!(cfg.theme, "dark");
-        assert!(!cfg.sidebar_compact);
-        assert!(!cfg.auto_shrink_background, "configs without the key now default to off");
-        assert!(!cfg.standby_guard_enabled);
-        assert_eq!(cfg.standby_guard_mb, 2048);
-        assert_eq!(cfg.standby_min_free_mb, 1024);
+    fn loads_the_first_releases_settings() {
+        let old = r#"{ "watchdog_enabled": false, "min_free_gb": 3.0, "interval_sec": 45,
+            "cooldown_sec": 180, "purge_standby": true, "trim_targets_csv": "Discord, Spotify",
+            "minimize_to_tray_on_close": true, "sidebar_compact": true }"#;
+        let cfg: AppConfig = serde_json::from_str(old).expect("old settings must load");
+        assert!(!cfg.watchdog_enabled && cfg.theme == "dark");
+        assert!(!cfg.auto_shrink_background, "missing means off");
+        assert!(!cfg.notify_low_memory && cfg.window.is_none());
+        assert_eq!((cfg.standby_guard_mb, cfg.standby_min_free_mb), (2048, 1024));
+        assert_eq!(cfg.parsed_targets(), ["Discord", "Spotify"]);
     }
 
     #[test]
-    fn round_trips_theme_and_sidebar_compact() {
-        let cfg = AppConfig {
-            theme: "paper".to_string(),
-            sidebar_compact: true,
-            standby_guard_enabled: true,
-            auto_eco_apps_csv: "Discord, Spotify".to_string(),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&cfg).expect("serialize");
-        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(parsed.theme, "paper");
-        assert!(parsed.sidebar_compact);
-        assert!(parsed.standby_guard_enabled);
-        assert_eq!(parsed.parsed_eco_targets(), vec!["Discord", "Spotify"]);
+    fn a_damaged_file_is_kept_and_reported() {
+        let path = store::test_dir("config").join("config.json");
+        fs::write(&path, "{ \"min_free_gb\": ").unwrap();
+        let (cfg, warning) = load_from(&path);
+        assert_eq!(cfg, AppConfig::default());
+        assert!(warning.unwrap().contains("damaged"));
+        assert!(path.with_file_name("config.broken.json").exists());
+    }
+
+    #[test]
+    fn a_missing_file_is_a_normal_first_start() {
+        let (_, warning) = load_from(&store::test_dir("config").join("nothing.json"));
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn auto_pilot_knows_when_it_is_powerless() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.can_step_in(true) && !cfg.can_step_in(false), "cache work needs admin");
+        cfg.trim_targets_csv = "Discord".into();
+        assert!(cfg.can_step_in(false));
     }
 }

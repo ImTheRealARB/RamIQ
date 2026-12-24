@@ -12,10 +12,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/ramiq-overview.png" alt="RamIQ overview: available memory, a breakdown bar, a two-minute usage chart and root-cause findings" width="820">
+  <img src="docs/screenshots/ramiq-overview.png" alt="RamIQ: this PC's memory drawn as a memory stick with one chip per app, the list of apps, and what is worth fixing" width="820">
 </p>
 
-Most "RAM cleaners" squeeze every app's memory, which faults straight back in. RamIQ shows where the memory goes (startup apps, third-party services, ghost services, overlapping drivers, a bloated cache), lets you change the real causes with one-click undo, and keeps a watchdog in the tray that acts only below your threshold. It is Rust with `egui` and direct Win32 calls: no Electron, about 2 MB of RAM in the tray.
+Most "RAM cleaners" squeeze every app's memory, which faults straight back in. RamIQ draws your memory as a stick with one chip per app, points at the real causes (startup apps, services that outlive the app you switched off, two VPNs at once, an app that keeps growing), lets you change them with one-click undo, and keeps Auto-Pilot in the tray, which acts only below your threshold. It is Rust with `egui` and direct Win32 calls: no Electron, about 2 MB of RAM in the tray.
 
 ## Installation
 
@@ -48,14 +48,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 | Page | What you do there |
 |---|---|
-| **Overview** | Live memory breakdown, findings, top apps. Quick Clean, per-app Trim, Efficiency Mode. |
-| **Startup apps** | Toggle classic and Microsoft Store startup apps (the same flags Task Manager uses). |
-| **Services** | Set third-party services to Manual. Windows and antivirus services are protected. |
-| **Auto-Pilot** | Watchdog thresholds, Standby Guard, Efficiency Mode watchlist, start at sign-in. |
-| **Tuning** | Page file, SysMain, kernel paging flags, `.wslconfig` limit, third-party drivers. |
-| **History** | Undo any change, the last one, or all of them. |
+| **Memory** | Where memory goes, app by app, and what is worth fixing. Quick clean, and Trim, Close or Efficiency mode for one app. |
+| **Startup** | Switch startup apps off (the same flags Task Manager uses) and set third-party services to Manual. Windows and antivirus services are protected. |
+| **Auto-Pilot** | The last 24 hours, the limit below which it steps in, what it may do, apps kept in Efficiency mode, start at sign-in. |
+| **System** | Page file, SysMain, caches, `.wslconfig` limit, added drivers. |
+| **History** | Undo any change, or all of them. |
 
-`F5` rescans, `Ctrl+Shift+C` runs Quick Clean, `Ctrl+1` to `Ctrl+6` switch pages. `ramiq.exe --tray` starts hidden in the tray. Scanning needs no admin rights; system-wide changes (services, page file, kernel flags, deep cleaning) do.
+`Ctrl+1` to `Ctrl+5` switch pages, `F5` rescans, `Ctrl+F` finds an app, `Ctrl+Shift+C` runs Quick clean, `Ctrl+T` switches between dark and light. `ramiq.exe --tray` starts hidden in the tray. Scanning needs no admin rights; system-wide changes (services, page file, kernel flags, deep cleaning) do.
 
 <details>
 <summary><b>What RamIQ changes, and how to undo it</b></summary>
@@ -65,16 +64,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **Page file:** `PagingFiles` under `HKLM\...\Memory Management`. Refuses a maximum below 4096 MB and checks free space. Needs a restart.
 - **Kernel paging flags:** only resets `DisablePagingExecutive` and `ClearPageFileAtShutdown` to their defaults. Needs a restart.
 - **`.wslconfig`:** sets `memory=` and `autoMemoryReclaim=gradual`, keeping your other settings.
-- **Start at sign-in:** a scheduled task named `RamIQWatchdog`.
+- **Start when I sign in:** a `RamIQ` value under your own `Run` key. If RamIQ is installed in Program Files and runs as administrator, a scheduled task named `RamIQWatchdog` instead, so Auto-Pilot has admin rights without a prompt.
 - **Memory cleaning** changes nothing on disk and is not journaled.
 
-Every persistent change is journaled in `%LOCALAPPDATA%\ramiq\history.json` with its previous state; undo it from the History page. To uninstall, undo your changes, then delete `%LOCALAPPDATA%\ramiq` and the Start Menu shortcut. Create a restore point before changing the page file.
+Every persistent change is journaled in `%LOCALAPPDATA%\ramiq\history.json` with its previous state; undo it from the History page. To uninstall, undo your changes, switch off **Start when I sign in**, choose Quit in the tray menu, then delete `%LOCALAPPDATA%\ramiq` and the Start Menu shortcut. Create a restore point before changing the page file.
 
 </details>
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `cargo test` before opening a PR (it includes a headless render of every page in both themes), and keep `unsafe` code inside `src/winapi/`.
+Issues and pull requests are welcome. Run `cargo test` before opening a PR (it includes a headless render of every page in both themes), and keep `unsafe` code inside `src/winapi/`. `cargo run --features demo` opens the window with a made-up PC and no way to change anything, which is handy for UI work and screenshots.
 
 ## License
 

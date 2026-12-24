@@ -1,19 +1,15 @@
-//! Smart, multi-stage Windows RAM reclamation and Efficiency Mode controls.
+//! The memory-cleaning stages, each one separate so a clean only does what it says.
 //!
-//! Why traditional Standby-only cleaners look broken ("only frees 2-5 MB"):
-//! Windows `Available RAM` ALREADY includes Standby Cache! So purging Standby alone
-//! barely moves the "In Use / Available" counter — even when gigabytes of cache moved
-//! to Free/Zero pages.
+//! What to know before changing anything here: "available" memory already includes the cache
+//! (Windows calls it the standby list), so emptying the cache cannot raise it. Trimming apps does
+//! raise it, but the apps read their memory straight back in as soon as they are used. That is
+//! why the everyday clean trims nothing, and why every result reports available memory before and
+//! after instead of a "freed" number.
 //!
-//! RamIQ's Smart Quick Clean performs real, layered reclamation:
-//! 1. **Shrink idle background app working sets** (`K32EmptyWorkingSet` on non-protected
-//!    apps >= 12 MB, skipping whichever app owns your active foreground window so
-//!    your active app never stutters — and working EVEN WITHOUT Admin for user apps!).
-//! 2. **Kernel Page Combining** (`NtSetSystemInformation(130)` when Admin) deduplicates
-//!    identical memory pages across processes into shared copy-on-write pages.
-//! 3. **Flush Modified List & System File Cache** (when Admin) writes dirty pages cleanly
-//!    and releases stale file cache bloat.
-//! 4. **Purge Standby List** (when Admin) drops old closed-app file caches into Truly Free RAM.
+//! 1. **Trim apps** (`K32EmptyWorkingSet`): works without admin rights, on apps only.
+//! 2. **Merge identical pages** (admin): the kernel keeps one copy of pages that are the same.
+//! 3. **Write out changed pages / empty the file cache** (admin).
+//! 4. **Empty the cache** (admin): all of it, or only the part Windows values least.
 
 use std::collections::HashSet;
 
@@ -23,55 +19,13 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 
+use crate::apps::{self, Paths};
+use crate::efficiency::matches_target;
 use crate::{format, memory, winapi};
-
-/// Core Windows OS, shell, and security processes that must NEVER have their working set
-/// forcefully emptied or Efficiency Mode altered.
-const PROTECTED_PROCESSES: &[&str] = &[
-    "system",
-    "registry",
-    "memcompression",
-    "memory compression",
-    "csrss.exe",
-    "smss.exe",
-    "wininit.exe",
-    "winlogon.exe",
-    "services.exe",
-    "lsass.exe",
-    "dwm.exe",
-    "explorer.exe",
-    "msmpeng.exe",
-    "securityhealthservice.exe",
-    "securityhealthsystray.exe",
-    "audiodg.exe",
-    "svchost.exe",
-    "searchhost.exe",
-    "startmenuexperiencehost.exe",
-    "shellexperiencehost.exe",
-    "textinputhost.exe",
-    "runtimebroker.exe",
-    "sihost.exe",
-    "ctfmon.exe",
-    "fontdrvhost.exe",
-    "ramiq.exe",
-];
 
 /// Minimum working set (12 MB) required before shrinking a background process during Quick Clean.
 /// Tiny processes (< 12 MB) yield almost no RAM and aren't worth the handle churn.
 const MIN_SHRINK_WORKING_SET_BYTES: u64 = 12 * 1024 * 1024;
-
-/// Returns true if a process name is on the protected Windows OS deny-list.
-pub fn is_protected_process(name: &str) -> bool {
-    let lower = name.trim().to_lowercase();
-    let with_exe = if lower.ends_with(".exe") {
-        lower.clone()
-    } else {
-        format!("{lower}.exe")
-    };
-    PROTECTED_PROCESSES
-        .iter()
-        .any(|&p| p == lower || p == with_exe)
-}
 
 #[derive(Debug, Clone)]
 pub struct TrimOptions {
@@ -96,7 +50,7 @@ pub struct TrimOptions {
 }
 
 impl TrimOptions {
-    /// Quick Clean (Overview button, tray, Ctrl+Shift+C).
+    /// Quick Clean (Memory page, tray, Ctrl+Shift+C).
     ///
     /// Deliberately does NOT trim app working sets. Measured on the dev machine (2026-12-08):
     /// trimming Brave raised Available by 1.65 GB, which was back to baseline within 2 minutes
@@ -166,101 +120,76 @@ impl TrimOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TrimOutcome {
     pub skipped_healthy: bool,
-    pub before_used_bytes: u64,
-    pub after_used_bytes: u64,
     pub before_avail_bytes: u64,
     pub after_avail_bytes: u64,
     pub before_standby_bytes: u64,
     pub after_standby_bytes: u64,
     pub trimmed_pid_count: usize,
     pub trimmed_app_count: usize,
+    /// Apps on the "always trim" list that RamIQ refuses to touch.
+    pub refused: Vec<String>,
     pub combined_bytes: u64,
     pub standby_purged: bool,
     pub modified_flushed: bool,
     pub file_cache_flushed: bool,
-    pub had_admin: bool,
 }
 
 impl TrimOutcome {
-    /// Positive bytes of active physical RAM freed (`before_used - after_used`).
-    pub fn ram_freed_bytes(&self) -> u64 {
-        self.before_used_bytes.saturating_sub(self.after_used_bytes)
+    fn did_nothing(&self) -> bool {
+        self.trimmed_pid_count == 0
+            && !self.standby_purged
+            && !self.modified_flushed
+            && !self.file_cache_flushed
+            && self.combined_bytes == 0
     }
 
-    /// Positive bytes of Standby Cache converted into Truly Free/Zero RAM.
+    /// Bytes that left the cache.
     pub fn standby_cleared_bytes(&self) -> u64 {
-        self.before_standby_bytes
-            .saturating_sub(self.after_standby_bytes)
+        self.before_standby_bytes.saturating_sub(self.after_standby_bytes)
     }
 
-    /// Formats a clear, honest one-line summary for GUI banners, toasts, and watchdog logs.
+    /// One honest line: what was done, then what it did to available memory.
     pub fn summary(&self) -> String {
         if self.skipped_healthy {
-            return format!(
-                "Skipped: available RAM is already healthy ({}).",
-                format::fmt_bytes(self.before_avail_bytes)
-            );
+            return format!("Nothing to do: {} is available.", format::fmt_bytes(self.before_avail_bytes));
         }
-
         let mut parts = Vec::new();
-        let freed = self.ram_freed_bytes();
-
         if self.trimmed_app_count > 0 {
-            if freed > 0 {
-                parts.push(format!(
-                    "Freed {} from {} apps ({} tasks)",
-                    format::fmt_bytes(freed),
-                    self.trimmed_app_count,
-                    self.trimmed_pid_count
-                ));
-            } else {
-                parts.push(format!(
-                    "Trimmed {} apps ({} tasks)",
-                    self.trimmed_app_count, self.trimmed_pid_count
-                ));
-            }
+            parts.push(format!(
+                "trimmed {} ({})",
+                format::count(self.trimmed_app_count, "app"),
+                format::count(self.trimmed_pid_count, "process")
+            ));
         }
-
         if self.standby_purged {
-            let cleared = self.standby_cleared_bytes();
-            if cleared > 0 {
-                parts.push(format!("Swept {} standby cache", format::fmt_bytes(cleared)));
-            } else {
-                parts.push("Standby cache swept".to_string());
-            }
+            parts.push(match self.standby_cleared_bytes() {
+                0 => "checked the cache".to_string(),
+                bytes => format!("emptied {} of cache", format::fmt_bytes(bytes)),
+            });
         }
-
         if self.combined_bytes > 0 {
-            parts.push(format!("Combined {}", format::fmt_bytes(self.combined_bytes)));
+            parts.push(format!("merged {} of identical pages", format::fmt_bytes(self.combined_bytes)));
         }
-
         if self.modified_flushed {
-            parts.push("Wrote out modified pages".to_string());
+            parts.push("wrote changed pages to disk".to_string());
         }
         if self.file_cache_flushed {
-            parts.push("Emptied file cache".to_string());
+            parts.push("emptied the file cache".to_string());
         }
-
-        if parts.is_empty() {
-            parts.push("Memory sweep complete".to_string());
-        }
-
-        let avail_delta = self.after_avail_bytes as i64 - self.before_avail_bytes as i64;
-        let mut line = format!(
-            "{}. Available {} to {} ({})",
-            parts.join(" · "),
+        let done = format::sentence(&parts.join(", "));
+        let refused = if self.refused.is_empty() {
+            String::new()
+        } else {
+            format!(" Left alone: {}.", self.refused.join(", "))
+        };
+        format!(
+            "{done}. Available went from {} to {}.{refused}",
             format::fmt_bytes(self.before_avail_bytes),
             format::fmt_bytes(self.after_avail_bytes),
-            format::fmt_signed_bytes(avail_delta),
-        );
-
-        if !self.had_admin && !self.standby_purged {
-            line.push_str(". Unlock Full Control to also clear caches and merge pages");
-        }
-        line
+        )
     }
 }
 
@@ -281,7 +210,7 @@ pub fn run_trim(opts: &TrimOptions) -> Result<TrimOutcome, String> {
     let trims_apps = opts.shrink_background_apps || !opts.processes.is_empty();
     if !trims_apps && !winapi::is_admin() {
         return Err(
-            "Cleaning memory needs admin rights. Click Unlock Full Control (the lock button in the sidebar)."
+            "Cleaning needs admin rights. Click Unlock at the top right."
                 .to_string(),
         );
     }
@@ -291,47 +220,43 @@ pub fn run_trim(opts: &TrimOptions) -> Result<TrimOutcome, String> {
     let avail_gb = before_quick.available_physical_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
     // Smart gate: skip if physical available RAM is already above the threshold
-    if let Some(threshold_gb) = opts.min_free_gb {
-        if avail_gb >= threshold_gb {
-            return Ok(TrimOutcome {
-                skipped_healthy: true,
-                before_used_bytes: before_quick.used_physical_bytes,
-                after_used_bytes: before_quick.used_physical_bytes,
-                before_avail_bytes: before_quick.available_physical_bytes,
-                after_avail_bytes: before_quick.available_physical_bytes,
-                before_standby_bytes: before_standby,
-                after_standby_bytes: before_standby,
-                trimmed_pid_count: 0,
-                trimmed_app_count: 0,
-                combined_bytes: 0,
-                standby_purged: false,
-                modified_flushed: false,
-                file_cache_flushed: false,
-                had_admin: winapi::is_admin(),
-            });
-        }
+    if opts.min_free_gb.is_some_and(|threshold| avail_gb >= threshold) {
+        return Ok(TrimOutcome {
+            skipped_healthy: true,
+            before_avail_bytes: before_quick.available_physical_bytes,
+            after_avail_bytes: before_quick.available_physical_bytes,
+            before_standby_bytes: before_standby,
+            after_standby_bytes: before_standby,
+            ..TrimOutcome::default()
+        });
     }
 
     let is_admin = winapi::is_admin();
-    let mut trimmed_pid_count = 0usize;
-    let mut trimmed_app_count = 0usize;
+    let mut trimmed = Trimmed::default();
+    let mut refused = Vec::new();
 
-    // Stage 1: Shrink background app working sets (or explicitly requested apps)
+    // Stage 1: apps. Names RamIQ refuses are reported, and do not stop the other stages.
     if opts.shrink_background_apps {
-        let (pids, apps) = trim_all_safe_background_apps(opts.skip_foreground)?;
-        trimmed_pid_count += pids;
-        trimmed_app_count += apps;
+        trimmed = trim_background_apps(opts.skip_foreground)?;
     } else if !opts.processes.is_empty() {
-        let (pids, apps) = trim_named_processes(&opts.processes)?;
-        trimmed_pid_count += pids;
-        trimmed_app_count += apps;
+        let (allowed, off_limits): (Vec<String>, Vec<String>) =
+            opts.processes.iter().cloned().partition(|t| !apps::is_protected_name(t));
+        refused = off_limits;
+        trimmed = trim_named(&allowed)?;
     }
 
     // Kernel stages. Each requested stage either runs or is reported: nothing is skipped or
     // swallowed silently. Failures are collected so one failing stage does not hide the others,
     // then returned as an error that also says what did succeed.
     let mut failures: Vec<String> = Vec::new();
-    let needs_admin = |stage: &str| format!("{stage}: needs admin rights (Unlock Full Control)");
+    let needs_admin = |stage: &str| format!("{stage}: needs admin rights");
+    if trims_apps && trimmed.pids == 0 {
+        failures.push(match trimmed.denied {
+            0 if refused.is_empty() => "No matching app is running".to_string(),
+            0 => format!("RamIQ does not trim {}", refused.join(", ")),
+            n => format!("Windows allowed none of {} to be trimmed", format::count(n, "process")),
+        });
+    }
 
     // Stage 2: Kernel physical page combining.
     let mut combined_bytes = 0u64;
@@ -391,123 +316,80 @@ pub fn run_trim(opts: &TrimOptions) -> Result<TrimOutcome, String> {
 
     let outcome = TrimOutcome {
         skipped_healthy: false,
-        before_used_bytes: before_quick.used_physical_bytes,
-        after_used_bytes: after_quick.used_physical_bytes,
         before_avail_bytes: before_quick.available_physical_bytes,
         after_avail_bytes: after_quick.available_physical_bytes,
         before_standby_bytes: before_standby,
         after_standby_bytes: after_standby,
-        trimmed_pid_count,
-        trimmed_app_count,
+        trimmed_pid_count: trimmed.pids,
+        trimmed_app_count: trimmed.apps,
+        refused,
         combined_bytes,
         standby_purged,
         modified_flushed,
         file_cache_flushed,
-        had_admin: is_admin,
     };
     if failures.is_empty() {
         Ok(outcome)
+    } else if outcome.did_nothing() {
+        Err(format!("{}. Nothing was changed.", failures.join("; ")))
     } else {
-        Err(format!("{}. Done anyway: {}", failures.join("; "), outcome.summary()))
+        Err(format!("{}. The rest worked: {}", failures.join("; "), outcome.summary()))
     }
 }
 
-/// Shrinks working sets of all safe, non-protected processes >= 12 MB.
-/// Skips RamIQ itself and (when `skip_foreground` is true) whichever non-RamIQ app owns the active window.
-fn trim_all_safe_background_apps(skip_foreground: bool) -> Result<(usize, usize), String> {
-    let current_pid = std::process::id();
+/// What a round of trimming achieved.
+#[derive(Default)]
+struct Trimmed {
+    pids: usize,
+    apps: usize,
+    /// Processes Windows would not let us trim.
+    denied: usize,
+}
+
+/// Trims every app of at least 12 MB that RamIQ is allowed to touch. RamIQ itself is always
+/// skipped, and so is the app in front when `skip_foreground` is set.
+fn trim_background_apps(skip_foreground: bool) -> Result<Trimmed, String> {
     let procs = winapi::query_all_processes()?;
-
-    // Determine which app currently owns the foreground window (ignoring RamIQ itself so
-    // clicking Quick Clean inside RamIQ still cleans all other apps!).
-    let fg_name_lower: Option<String> = if skip_foreground {
-        winapi::foreground_process_id().and_then(|fg_pid| {
-            procs
-                .iter()
-                .find(|p| p.pid == fg_pid)
-                .map(|p| p.name.to_lowercase())
-                .filter(|n| n != "ramiq.exe")
-        })
-    } else {
-        None
-    };
-
-    let mut trimmed_pids = 0usize;
-    let mut trimmed_apps: HashSet<String> = HashSet::new();
-
-    for p in procs {
-        if p.pid == current_pid {
-            continue;
-        }
-        if p.working_set_bytes < MIN_SHRINK_WORKING_SET_BYTES {
-            continue;
-        }
-        if is_protected_process(&p.name) {
-            continue;
-        }
-        let lower = p.name.to_lowercase();
-        if let Some(ref fg) = fg_name_lower {
-            if &lower == fg {
-                continue;
-            }
-        }
-
-        if empty_pid_working_set(p.pid) {
-            trimmed_pids += 1;
-            trimmed_apps.insert(lower);
-        }
-    }
-
-    Ok((trimmed_pids, trimmed_apps.len()))
+    let front: Option<String> = winapi::foreground_process_id()
+        .filter(|_| skip_foreground)
+        .and_then(|pid| procs.iter().find(|p| p.pid == pid))
+        .map(|p| p.name.to_lowercase());
+    trim_where(&procs, |p| {
+        p.working_set_bytes >= MIN_SHRINK_WORKING_SET_BYTES
+            && front.as_deref() != Some(p.name.to_lowercase().as_str())
+    })
 }
 
-/// Empties working sets ONLY for explicitly requested process names (skipping protected system procs).
-fn trim_named_processes(targets: &[String]) -> Result<(usize, usize), String> {
-    let normalized_targets: Vec<String> = targets
-        .iter()
-        .map(|t| t.trim().to_lowercase().trim_end_matches(".exe").to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
+/// Trims only the named apps.
+fn trim_named(targets: &[String]) -> Result<Trimmed, String> {
+    let procs = winapi::query_all_processes()?;
+    trim_where(&procs, |p| {
+        let key = p.name.to_lowercase();
+        targets.iter().any(|t| matches_target(&key, t))
+    })
+}
 
-    // Refuse upfront if user explicitly passed a protected OS process
-    for t in &normalized_targets {
-        if is_protected_process(t) {
-            return Err(format!(
-                "Refusing to trim protected Windows process `{t}`. Trimming OS processes causes severe stutters or crashes."
-            ));
-        }
-    }
-
-    let (groups, _, _, _) = memory::scan_process_groups()?;
-    let mut trimmed_pids = 0usize;
-    let mut trimmed_apps = 0usize;
-
-    for g in groups {
-        let proc_base = g.name.to_lowercase();
-        let proc_stem = proc_base.trim_end_matches(".exe");
-        if is_protected_process(&proc_base) {
+fn trim_where(
+    procs: &[winapi::KernelProcessMem],
+    wanted: impl Fn(&winapi::KernelProcessMem) -> bool,
+) -> Result<Trimmed, String> {
+    let paths = Paths::new();
+    let mut out = Trimmed::default();
+    let mut names: HashSet<String> = HashSet::new();
+    for p in procs.iter().filter(|p| wanted(p)) {
+        // Checked per process, with its folder, so a system program nobody listed is still safe.
+        if paths.off_limits(&p.name, p.pid) {
             continue;
         }
-        let matched = normalized_targets
-            .iter()
-            .any(|t| proc_stem == t || proc_base == *t);
-        if !matched {
-            continue;
-        }
-
-        let mut app_hit = false;
-        for pid in g.pids {
-            if empty_pid_working_set(pid) {
-                trimmed_pids += 1;
-                app_hit = true;
-            }
-        }
-        if app_hit {
-            trimmed_apps += 1;
+        if empty_pid_working_set(p.pid) {
+            out.pids += 1;
+            names.insert(p.name.to_lowercase());
+        } else {
+            out.denied += 1;
         }
     }
-
-    Ok((trimmed_pids, trimmed_apps))
+    out.apps = names.len();
+    Ok(out)
 }
 
 fn empty_pid_working_set(pid: u32) -> bool {
@@ -526,48 +408,6 @@ fn empty_pid_working_set(pid: u32) -> bool {
     }
 }
 
-/// Toggles Windows 11 Efficiency Mode (EcoQoS + Low Memory Priority + Idle CPU class)
-/// on all running instances of `app_name`.
-pub fn toggle_app_efficiency_mode(app_name: &str, enable: bool) -> Result<String, String> {
-    if is_protected_process(app_name) {
-        return Err(format!(
-            "Refusing to throttle protected Windows process `{app_name}`."
-        ));
-    }
-    let (groups, _, _, _) = memory::scan_process_groups()?;
-    let target = groups
-        .into_iter()
-        .find(|g| g.name.eq_ignore_ascii_case(app_name))
-        .ok_or_else(|| format!("`{app_name}` is no longer running."))?;
-
-    let mut updated = 0usize;
-    let mut last_err: Option<String> = None;
-    for pid in target.pids {
-        match winapi::set_process_efficiency_mode(pid, enable) {
-            Ok(()) => updated += 1,
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    if updated == 0 {
-        return Err(last_err.unwrap_or_else(|| {
-            format!(
-                "Windows denied permission to change Efficiency Mode on `{app_name}`. Try 'Unlock Full Control' in the sidebar."
-            )
-        }));
-    }
-
-    if enable {
-        Ok(format!(
-            "Enabled Efficiency Mode (EcoQoS + Low RAM Priority) on `{app_name}` ({updated} task(s))."
-        ))
-    } else {
-        Ok(format!(
-            "Restored Normal priority on `{app_name}` ({updated} task(s))."
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,11 +422,27 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_trim_protected_os_processes() {
-        assert!(trim_named_processes(&["csrss".to_string()]).is_err());
-        assert!(trim_named_processes(&["lsass.exe".to_string()]).is_err());
-        assert!(trim_named_processes(&["MsMpEng".to_string()]).is_err());
-        assert!(is_protected_process("SearchHost.exe"));
-        assert!(is_protected_process("dwm.exe"));
+    fn a_protected_name_is_refused_and_named() {
+        let opts = TrimOptions { processes: vec!["csrss".into()], ..TrimOptions::single_app("x") };
+        let err = run_trim(&opts).unwrap_err();
+        assert!(err.contains("csrss") && err.contains("Nothing was changed"), "{err}");
+    }
+
+    #[test]
+    fn trimming_an_app_that_is_not_running_is_not_a_success() {
+        let err = run_trim(&TrimOptions::single_app("no-such-app-here")).unwrap_err();
+        assert!(err.contains("No matching app"), "{err}");
+    }
+
+    #[test]
+    fn the_summary_reports_available_memory_not_freed_memory() {
+        let out = TrimOutcome {
+            before_avail_bytes: 3 * memory::GB,
+            after_avail_bytes: 4 * memory::GB,
+            trimmed_app_count: 1,
+            trimmed_pid_count: 3,
+            ..TrimOutcome::default()
+        };
+        assert_eq!(out.summary(), "Trimmed 1 app (3 processes). Available went from 3.0 GB to 4.0 GB.");
     }
 }

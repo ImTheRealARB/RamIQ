@@ -16,7 +16,10 @@
 use std::ptr::{null, null_mut};
 
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_MORE_DATA, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, EnumServicesStatusExW,
     OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatusEx, StartServiceW,
@@ -25,7 +28,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_AUTO_START, SERVICE_BOOT_START, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
     SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_DRIVER, SERVICE_NO_CHANGE,
     SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATE_ALL,
-    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_SYSTEM_START, SERVICE_WIN32,
+    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_SYSTEM_START, SERVICE_WIN32,
 };
 
 use crate::undo::{self, UndoAction};
@@ -131,10 +134,12 @@ pub struct ServiceInfo {
     pub is_third_party: bool,
     pub protected: bool,
     pub note: Option<String>,
+    /// Who made it, from the file's version details. Only filled in for drivers.
+    pub company: Option<String>,
 }
 
 /// Live status of Windows `SysMain` (Superfetch) service for SSD idle-RAM tuning.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SysMainStatus {
     pub exists: bool,
     pub is_running: bool,
@@ -161,19 +166,46 @@ pub fn list_services(third_party_only: bool) -> Result<Vec<ServiceInfo>, String>
 /// Lists currently ACTIVE (running) third-party kernel drivers — helpful for investigating high Non-Paged Pool!
 pub fn list_active_third_party_drivers() -> Result<Vec<ServiceInfo>, String> {
     let drivers = enum_scm_entries(SERVICE_DRIVER, SERVICE_ACTIVE, false)?;
-    Ok(drivers
+    // Windows keeps its own and everyone else's drivers in the same folder, so the location says
+    // nothing. The company name inside the driver file does.
+    let mut found: Vec<ServiceInfo> = drivers
         .into_iter()
-        .filter(|d| {
-            let p = d.binary_path.to_lowercase();
-            let is_builtin_windows_driver = p.is_empty()
-                || p.starts_with(r"system32\drivers\")
-                || p.starts_with(r"\systemroot\system32\drivers\")
-                || p.contains(r"\windows\system32\drivers\")
-                || p.contains(r"\windows\system32\driverstore\")
-                || d.display_name.to_lowercase().contains("microsoft");
-            (!is_builtin_windows_driver) || d.note.is_some()
+        .filter_map(|mut d| {
+            let path = driver_file(&d.name, &d.binary_path);
+            let company = winapi::version_string(&path, "CompanyName");
+            if company.as_deref().is_some_and(|c| c.to_lowercase().contains("microsoft")) {
+                return None;
+            }
+            d.company = company;
+            d.binary_path = path;
+            Some(d)
         })
-        .collect())
+        .collect();
+    // Grouped by maker; files that name nobody go last.
+    found.sort_by_key(|d| {
+        (d.company.is_none(), d.company.clone().unwrap_or_default().to_lowercase(), d.name.to_lowercase())
+    });
+    Ok(found)
+}
+
+/// Turns the way the service manager writes a driver path (`\SystemRoot\...`, `System32\...`,
+/// `\??\C:\...`, or nothing at all) into a normal file path.
+fn driver_file(name: &str, raw: &str) -> String {
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let raw = raw.trim().trim_matches('"');
+    if raw.is_empty() {
+        // No path means the default place, which Windows documents as drivers\<name>.sys.
+        return format!(r"{windir}\System32\drivers\{name}.sys");
+    }
+    // ASCII only, so the lowercase copy has the same length and its offsets fit `raw`.
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(r"\systemroot\") {
+        return format!(r"{windir}\{}", &raw[raw.len() - rest.len()..]);
+    }
+    if lower.starts_with(r"system32\") {
+        return format!(r"{windir}\{raw}");
+    }
+    raw.strip_prefix(r"\??\").unwrap_or(raw).to_string()
 }
 
 fn enum_scm_entries(
@@ -275,6 +307,7 @@ fn enum_scm_entries(
                 is_third_party,
                 protected,
                 note,
+                company: None,
             });
         }
 
@@ -405,6 +438,7 @@ fn query_single_service(service_name: &str) -> Result<ServiceInfo, String> {
             is_third_party,
             protected,
             note,
+            company: None,
         })
     }
 }
@@ -429,7 +463,13 @@ fn is_protected_service(name: &str, binary_path: &str) -> bool {
         || PROTECTED_SERVICE_KEYWORDS
             .iter()
             .any(|kw| n.contains(kw) || p.contains(kw))
-        || THIRD_PARTY_SECURITY_DIRS.iter().any(|dir| p.contains(dir))
+        || is_security_path(&p)
+}
+
+/// True when a program lives in the folder of an antivirus or endpoint-security product.
+/// Shared with the memory trimmer, so both follow the same rule. Expects a lowercase path.
+pub fn is_security_path(lower_path: &str) -> bool {
+    THIRD_PARTY_SECURITY_DIRS.iter().any(|dir| lower_path.contains(dir))
 }
 
 fn match_heavy_hint(name: &str, display: &str, _path: &str) -> Option<String> {
@@ -456,7 +496,7 @@ pub fn set_service_manual(service_name: &str, stop_now: bool) -> Result<String, 
 
     if !winapi::is_admin() {
         return Err(
-            "Changing Windows services requires Administrator privileges. Click 'Unlock Full Control' in the sidebar."
+            "Changing Windows services requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
@@ -467,9 +507,7 @@ pub fn set_service_manual(service_name: &str, stop_now: bool) -> Result<String, 
         return Ok(format!("`{}` is already set to Manual. Nothing changed.", target.name));
     }
 
-    change_start_type_win32(&target.name, SERVICE_DEMAND_START, stop_now, false)?;
-
-    let id = undo::record(
+    let (_, note) = undo::journaled(
         format!(
             "Set service `{}` ({}) from {} to Manual",
             target.name, target.display_name, target.start_type_label
@@ -479,17 +517,16 @@ pub fn set_service_manual(service_name: &str, stop_now: bool) -> Result<String, 
             previous_start_type: target.start_type,
             was_running: target.is_running,
         },
+        || change_start_type_win32(&target.name, SERVICE_DEMAND_START, stop_now, false),
     )?;
 
-    Ok(format!(
-        "`{}` switched to Manual{}. Saved to Undo History (#{id}).",
-        target.name,
-        if stop_now && target.is_running {
-            " & stopped"
-        } else {
-            ""
+    Ok(match note {
+        Some(problem) => format!("{} no longer starts with Windows. {problem}", target.display_name),
+        None if stop_now && target.is_running => {
+            format!("{} is stopped and no longer starts with Windows.", target.display_name)
         }
-    ))
+        None => format!("{} no longer starts with Windows.", target.display_name),
+    })
 }
 
 /// Inspects Windows `SysMain` (Superfetch) status directly from SCM.
@@ -515,19 +552,18 @@ pub fn inspect_sysmain() -> SysMainStatus {
 pub fn set_sysmain_manual_stopped(pause_on_ssd: bool) -> Result<String, String> {
     if !winapi::is_admin() {
         return Err(
-            "Changing SysMain requires Administrator privileges. Click 'Unlock Full Control' in the sidebar."
+            "Changing SysMain requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
     let current = query_single_service("SysMain")?;
     let (new_start, stop_now, start_now, label) = if pause_on_ssd {
-        (SERVICE_DEMAND_START, true, false, "Manual & stopped (SSD mode)")
+        (SERVICE_DEMAND_START, true, false, "manual and stopped")
     } else {
-        (SERVICE_AUTO_START, false, true, "Automatic & running")
+        (SERVICE_AUTO_START, false, true, "automatic and running")
     };
 
-    change_start_type_win32("SysMain", new_start, stop_now, start_now)?;
-    let id = undo::record(
+    let (_, note) = undo::journaled(
         format!(
             "Set SysMain (Superfetch) from {} to {}",
             current.start_type_label, label
@@ -537,11 +573,13 @@ pub fn set_sysmain_manual_stopped(pause_on_ssd: bool) -> Result<String, String> 
             previous_start_type: current.start_type,
             was_running: current.is_running,
         },
+        || change_start_type_win32("SysMain", new_start, stop_now, start_now),
     )?;
 
-    Ok(format!(
-        "SysMain set to {label}. Saved to Undo History (#{id})."
-    ))
+    Ok(match note {
+        Some(problem) => format!("SysMain was changed, but {problem}"),
+        None => format!("SysMain is now {label}."),
+    })
 }
 
 /// Restores a service's previous start type (used by `ramiq` undo).
@@ -553,15 +591,21 @@ pub fn restore_service_start_type(
     if !winapi::is_admin() {
         return Err("Restoring a Windows service requires Administrator privileges.".to_string());
     }
-    change_start_type_win32(service_name, previous_start_type, false, restart)
+    // The start type is what the journal recorded; a service that then refuses to start is
+    // reported by the next scan as "stopped", so it does not block the undo.
+    change_start_type_win32(service_name, previous_start_type, false, restart).map(|_| ())
 }
 
+/// Changes a service's start type, then optionally stops or starts it.
+///
+/// `Err` means nothing changed. `Ok(Some(text))` means the start type changed but the stop or
+/// start did not go through, with the reason in words.
 fn change_start_type_win32(
     service_name: &str,
     new_start_type: u32,
     stop_now: bool,
     start_now: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
@@ -601,18 +645,55 @@ fn change_start_type_win32(
             ));
         }
 
+        let mut note = None;
         if stop_now {
             let mut status: SERVICE_STATUS = std::mem::zeroed();
-            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+            if ControlService(svc, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                note = match GetLastError() {
+                    ERROR_SERVICE_NOT_ACTIVE => None, // it was not running: nothing to stop
+                    ERROR_DEPENDENT_SERVICES_RUNNING => {
+                        Some("It keeps running until the next restart, because another service is using it.".to_string())
+                    }
+                    err => Some(format!("It would not stop now (error {err}), so it runs until the next restart.")),
+                };
+            } else if !wait_until_stopped(svc) {
+                note = Some("It is still shutting down.".to_string());
+            }
         }
-        if start_now {
-            let _ = StartServiceW(svc, 0, null());
+        if start_now && StartServiceW(svc, 0, null()) == 0 {
+            let err = GetLastError();
+            if err != ERROR_SERVICE_ALREADY_RUNNING {
+                note = Some(format!("it could not be started now (error {err}). It starts with Windows next time."));
+            }
         }
 
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        Ok(())
+        Ok(note)
     }
+}
+
+/// Gives a stopping service up to three seconds, so "stopped" is only claimed when it is true.
+unsafe fn wait_until_stopped(svc: *mut core::ffi::c_void) -> bool {
+    for _ in 0..15 {
+        let mut status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut needed: u32 = 0;
+        let ok = QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        );
+        if ok == 0 {
+            return false;
+        }
+        if status.dwCurrentState == SERVICE_STOPPED {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -649,6 +730,19 @@ mod tests {
             "ArmouryCrateService",
             r"C:\Program Files\ASUS\ArmouryCrate.exe"
         ));
+    }
+
+    #[test]
+    fn driver_paths_become_real_file_paths() {
+        std::env::var("SystemRoot").expect("Windows always sets SystemRoot");
+        let windir = std::env::var("SystemRoot").unwrap();
+        assert_eq!(driver_file("foo", ""), format!(r"{windir}\System32\drivers\foo.sys"));
+        assert_eq!(
+            driver_file("a", r"\SystemRoot\System32\DRIVERS\A.sys"),
+            format!(r"{windir}\System32\DRIVERS\A.sys")
+        );
+        assert_eq!(driver_file("b", r"System32\drivers\b.sys"), format!(r"{windir}\System32\drivers\b.sys"));
+        assert_eq!(driver_file("c", r"\??\C:\Program Files\C\c.sys"), r"C:\Program Files\C\c.sys");
     }
 
     #[test]

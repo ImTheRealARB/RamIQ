@@ -1,21 +1,24 @@
-//! RamIQ desktop UI (`eframe`/`egui`).
+//! The window.
 //!
-//! Threading model:
-//! - The UI thread only draws. It never enumerates processes or touches the registry.
-//! - A **live sampler** thread takes a `MemorySnapshot` when the UI asks (every 2 s while the
-//!   window exists) and wakes the UI with `request_repaint`. When the window is closed to the
-//!   tray, the whole app (and this thread) is dropped, so nothing samples in the background
-//!   except the lightweight watchdog in `watch.rs`.
-//! - Heavy scans and every system mutation run on one-shot **worker** threads and report back
-//!   over an `mpsc` channel (`BgResult`), so a slow Win32 call can never freeze a frame.
+//! Who does what:
+//! - This thread only draws. It never lists processes, reads files or waits for Windows.
+//! - The **live** thread takes a snapshot every two seconds while the window is open, and looks
+//!   up names and icons of programs it has not seen before.
+//! - Scans and every change to the PC run on short **worker** threads and answer over a channel,
+//!   so a slow call can never freeze the window.
+//!
+//! Closing the window drops all of this. Only the tray and Auto-Pilot stay.
 
-mod chrome;
+#[cfg(any(test, feature = "demo"))]
+pub mod demo;
 mod icons;
+mod shell;
+mod stick;
 mod theme;
 mod views;
 mod widgets;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
@@ -24,569 +27,637 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, Margin, ViewportCommand};
+use eframe::egui::{self, Color32, Key, TextureHandle, ViewportCommand};
 
-use crate::audit::AuditReport;
-use crate::config::{self, AppConfig};
-use crate::memory::MemorySnapshot;
-use crate::services::ServiceInfo;
-use crate::startup::StartupItem;
-use crate::trim::{self, TrimOptions, TrimOutcome};
-use crate::undo::UndoEntry;
-use crate::watch::WatchShared;
-use crate::{audit, memory, services, startup, undo, watch, winapi};
+use crate::apps::{self, AppBook, AppInfo};
+use crate::audit::{self, Finding, Scan};
+use crate::config::{self, AppConfig, WindowSize};
+use crate::memory::{self, Breakdown, MemorySnapshot, ProcessGroup};
+use crate::trim::{self, TrimOptions};
+use crate::watch::{self, WatchShared};
+use crate::{efficiency, undo, winapi};
 
-use icons::Icon;
-use theme::{sp, ThemeMode};
+use theme::{Palette, ThemeMode};
+use views::{memory::MemoryView, startup::StartupView, system::SystemView};
 
-/// How often the open window refreshes live memory figures.
-pub(crate) const LIVE_INTERVAL: Duration = Duration::from_secs(2);
-/// Samples kept for the Home chart (60 x 2 s = 2 minutes).
-pub(crate) const HISTORY_LEN: usize = 60;
+/// Time between two live snapshots.
+const LIVE_EVERY: Duration = Duration::from_secs(2);
+/// Points in an app's small chart: two minutes.
+pub const TRAIL_LEN: usize = 60;
+const TOAST_TIME: Duration = Duration::from_secs(7);
+
+const MIN_SIZE: [f32; 2] = [880.0, 600.0];
+const START_SIZE: [f32; 2] = [1180.0, 780.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Home,
+pub enum Page {
+    Memory,
     Startup,
-    Services,
     AutoPilot,
-    Tuning,
+    System,
     History,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProcessSort {
-    Ram,
-    Commit,
-    Name,
+impl Page {
+    pub const ALL: [Page; 5] = [Page::Memory, Page::Startup, Page::AutoPilot, Page::System, Page::History];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Memory => "Memory",
+            Page::Startup => "Startup",
+            Page::AutoPilot => "Auto-Pilot",
+            Page::System => "System",
+            Page::History => "History",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartupFilter {
-    All,
-    AutoStarting,
-    StoreApps,
+/// A program as the window shows it.
+pub struct Face {
+    pub info: AppInfo,
+    pub icon: Option<TextureHandle>,
+    /// The main colour of the icon, or grey.
+    pub color: Color32,
 }
 
-pub(crate) struct Toast {
-    pub message: String,
-    pub is_error: bool,
-    pub created: Instant,
+/// A short message at the bottom of the window.
+struct Toast {
+    text: String,
+    is_error: bool,
+    /// Offers to undo the change it reports.
+    undo: bool,
+    at: Instant,
 }
 
-/// Messages sent from one-shot worker threads back to the UI thread.
-pub(crate) enum BgResult {
-    FullScan {
-        snapshot: Result<MemorySnapshot, String>,
-        audit_report: Option<AuditReport>,
-        startup_items: Vec<StartupItem>,
-        third_party_services: Result<Vec<ServiceInfo>, String>,
-        undo_entries: Result<Vec<UndoEntry>, String>,
-        startup_task_installed: bool,
-        toast_on_done: Option<String>,
-    },
-    QuickClean(Result<TrimOutcome, String>),
-    ActionDone {
-        result: Result<String, String>,
-        refresh_full: bool,
-        refresh_memory_only: bool,
-    },
+/// Answers of worker threads.
+enum Reply {
+    Scan(Box<Scan>),
+    /// Names and icons of program files, by path.
+    Files(Vec<(String, AppInfo)>),
+    Done { result: Result<String, String>, undo: bool, rescan: bool },
 }
 
-/// The result of the last clean, kept briefly so Home can show before/after.
-pub(crate) struct CleanResult {
-    pub outcome: TrimOutcome,
-    pub at: Instant,
+/// Answers of the live thread.
+enum Live {
+    Snapshot(Result<Box<MemorySnapshot>, String>, HashSet<String>),
+    Faces(Vec<(String, AppInfo)>),
 }
 
-/// Handle to the live sampler thread.
-struct LiveSampler {
-    request: SyncSender<()>,
-    results: Receiver<Result<MemorySnapshot, String>>,
-    in_flight: bool,
+struct Sampler {
+    ask: SyncSender<()>,
+    answers: Receiver<Live>,
+    waiting: bool,
 }
 
-impl LiveSampler {
+impl Sampler {
     fn spawn(ctx: egui::Context) -> Self {
-        // Capacity 1: at most one request is queued, so a slow scan can never pile up work.
-        let (req_tx, req_rx) = mpsc::sync_channel::<()>(1);
-        let (res_tx, res_rx) = mpsc::channel();
+        // Room for one request, so a slow snapshot can never pile up work.
+        let (ask, asked) = mpsc::sync_channel::<()>(1);
+        let (tell, answers) = mpsc::channel();
         thread::Builder::new()
             .name("ramiq-live".into())
             .spawn(move || {
-                // Ends when the UI drops `request` (window closed): recv() then returns Err.
-                while req_rx.recv().is_ok() {
-                    let snap = memory::capture_snapshot(HISTORY_LEN);
-                    if res_tx.send(snap).is_err() {
-                        break;
+                let mut book = AppBook::default();
+                // Ends when the window closes, because `ask` is dropped with it.
+                while asked.recv().is_ok() {
+                    let snap = memory::capture_snapshot();
+                    let groups = snap.as_ref().map(|s| s.groups.clone()).unwrap_or_default();
+                    let eco = groups.iter().filter(|g| efficiency::is_on(&g.pids)).map(|g| g.key.clone()).collect();
+                    if tell.send(Live::Snapshot(snap.map(Box::new), eco)).is_err() {
+                        return;
                     }
                     ctx.request_repaint();
+                    // Icons come from disk. In small steps, biggest apps first, they appear as
+                    // they are read instead of all at once a second later.
+                    for part in groups.chunks(12) {
+                        let faces = book.learn(part);
+                        if !faces.is_empty() {
+                            if tell.send(Live::Faces(faces)).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             })
-            .expect("spawning the live sampler thread");
-        Self { request: req_tx, results: res_rx, in_flight: false }
+            .expect("Windows can start a thread");
+        Self { ask, answers, waiting: false }
     }
 }
 
-pub struct RamIQApp {
-    pub(crate) tab: Tab,
-    pub(crate) is_admin: bool,
-    pub(crate) shared: Arc<Mutex<WatchShared>>,
-    pub(crate) quit_flag: Arc<AtomicBool>,
-    /// Set by the hide button so the next close parks the app in the tray instead of quitting.
-    hide_requested: bool,
+pub struct App {
+    page: Page,
+    theme: ThemeMode,
+    is_admin: bool,
+    /// Made-up data: every action only says that it did nothing.
+    demo: bool,
+    shared: Arc<Mutex<WatchShared>>,
+    quit: Arc<AtomicBool>,
 
-    bg_tx: Sender<BgResult>,
-    bg_rx: Receiver<BgResult>,
-    pub(crate) busy_label: Option<String>,
-    live: Option<LiveSampler>,
+    /// This frame's copy of the settings. The original is in `shared`; `change` edits both.
+    cfg: AppConfig,
+    unsaved: bool,
 
-    // Data shown by the views. The snapshot sits behind `Arc` so a frame can hold it while
-    // calling `&mut self` methods, without cloning 60 process groups every frame.
-    pub(crate) snapshot: Option<Arc<MemorySnapshot>>,
-    pub(crate) audit_report: Option<AuditReport>,
-    pub(crate) startup_items: Vec<StartupItem>,
-    pub(crate) third_party_services: Vec<ServiceInfo>,
-    pub(crate) undo_entries: Vec<UndoEntry>,
-    pub(crate) startup_task_installed: bool,
-    last_live_request: Option<Instant>,
-    /// "In use" bytes over the last two minutes, oldest first.
-    pub(crate) in_use_history: VecDeque<u64>,
-    pub(crate) last_clean: Option<CleanResult>,
+    tx: Sender<Reply>,
+    rx: Receiver<Reply>,
+    /// What a worker is doing right now. Buttons that change the PC are off meanwhile.
+    busy: Option<String>,
+    scanning: bool,
+    scan_again: bool,
+    sampler: Option<Sampler>,
+    last_ask: Option<Instant>,
 
-    // Editable UI state.
-    pub(crate) active_theme: ThemeMode,
-    pub(crate) config_draft: AppConfig,
-    pub(crate) proc_search: String,
-    pub(crate) proc_sort: ProcessSort,
-    pub(crate) startup_search: String,
-    pub(crate) startup_filter: StartupFilter,
-    pub(crate) service_search: String,
-    pub(crate) service_running_only: bool,
-    pub(crate) pf_drive: String,
-    pub(crate) pf_initial_mb: u32,
-    pub(crate) pf_max_mb: u32,
-    pub(crate) wsl_cap_gb: u32,
-    pub(crate) show_all_findings: bool,
-    pub(crate) show_advanced_autopilot: bool,
-    pub(crate) toast: Option<Toast>,
+    // The PC as last read. Behind `Arc` so a page can hold them while it calls methods of `App`.
+    snap: Option<Arc<MemorySnapshot>>,
+    scan: Option<Arc<Scan>>,
+    parts: Breakdown,
+    findings: Vec<Finding>,
+    /// Programs by lowercase file name, and program files by path.
+    faces: HashMap<String, Face>,
+    files: HashMap<String, Face>,
+    trails: HashMap<String, VecDeque<u64>>,
+    eco: HashSet<String>,
+
+    toast: Option<Toast>,
+    focus_search: bool,
+    memory_view: MemoryView,
+    startup_view: StartupView,
+    system_view: SystemView,
 }
 
-impl RamIQApp {
-    /// Builds the app for a freshly opened window and starts the first scan.
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Mutex<WatchShared>>, quit_flag: Arc<AtomicBool>) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-        let mut app = Self::with_state(shared, quit_flag, winapi::is_admin());
-        theme::apply_theme(&cc.egui_ctx, &app.active_theme.palette());
-        app.live = Some(LiveSampler::spawn(cc.egui_ctx.clone()));
-        app.spawn_full_scan(false);
+/// The window's size, icon and frame.
+pub fn window(last: Option<WindowSize>) -> egui::ViewportBuilder {
+    let (size, maximized) = match last {
+        Some(w) if w.width.is_finite() && w.height.is_finite() => {
+            ([w.width.max(MIN_SIZE[0]), w.height.max(MIN_SIZE[1])], w.maximized)
+        }
+        _ => (START_SIZE, false),
+    };
+    egui::ViewportBuilder::default()
+        .with_title("RamIQ")
+        .with_decorations(false)
+        .with_inner_size(size)
+        .with_min_inner_size(MIN_SIZE)
+        .with_maximized(maximized)
+        .with_icon(crate::tray::window_icon())
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Mutex<WatchShared>>, quit: Arc<AtomicBool>) -> Self {
+        let mut app = Self::with_state(shared, quit, winapi::is_admin());
+        app.dress(&cc.egui_ctx);
+        app.sampler = Some(Sampler::spawn(cc.egui_ctx.clone()));
+        app.start_scan(&cc.egui_ctx);
         app
     }
 
-    fn with_state(shared: Arc<Mutex<WatchShared>>, quit_flag: Arc<AtomicBool>, is_admin: bool) -> Self {
-        let config_draft = shared.lock().map(|g| g.config.clone()).unwrap_or_default();
-        let active_theme = ThemeMode::from_key(&config_draft.theme);
-        let (bg_tx, bg_rx) = mpsc::channel();
+    fn with_state(shared: Arc<Mutex<WatchShared>>, quit: Arc<AtomicBool>, is_admin: bool) -> Self {
+        let cfg = watch::lock(&shared).config.clone();
+        let (tx, rx) = mpsc::channel();
         Self {
-            tab: Tab::Home,
+            page: Page::Memory,
+            theme: ThemeMode::from_key(&cfg.theme),
             is_admin,
+            demo: false,
             shared,
-            quit_flag,
-            hide_requested: false,
-            bg_tx,
-            bg_rx,
-            busy_label: None,
-            live: None,
-            snapshot: None,
-            audit_report: None,
-            startup_items: Vec::new(),
-            third_party_services: Vec::new(),
-            undo_entries: Vec::new(),
-            startup_task_installed: false,
-            last_live_request: None,
-            in_use_history: VecDeque::with_capacity(HISTORY_LEN),
-            last_clean: None,
-            active_theme,
-            config_draft,
-            proc_search: String::new(),
-            proc_sort: ProcessSort::Ram,
-            startup_search: String::new(),
-            startup_filter: StartupFilter::All,
-            service_search: String::new(),
-            service_running_only: true,
-            pf_drive: "C:".to_string(),
-            pf_initial_mb: 4096,
-            pf_max_mb: 16384,
-            wsl_cap_gb: 4,
-            show_all_findings: false,
-            show_advanced_autopilot: false,
+            quit,
+            cfg,
+            unsaved: false,
+            tx,
+            rx,
+            busy: None,
+            scanning: false,
+            scan_again: false,
+            sampler: None,
+            last_ask: None,
+            snap: None,
+            scan: None,
+            parts: Breakdown::default(),
+            findings: Vec::new(),
+            faces: HashMap::new(),
+            files: HashMap::new(),
+            trails: HashMap::new(),
+            eco: HashSet::new(),
             toast: None,
+            focus_search: false,
+            memory_view: MemoryView::default(),
+            startup_view: StartupView::default(),
+            system_view: SystemView::default(),
         }
     }
 
-    /// Headless constructor for tests: a real snapshot, no threads.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(theme: ThemeMode, is_admin: bool, compact: bool) -> Self {
-        let mut cfg = AppConfig::default();
-        cfg.theme = theme.key().to_string();
-        cfg.sidebar_compact = compact;
-        let shared = Arc::new(Mutex::new(WatchShared::new(cfg)));
-        let mut app = Self::with_state(shared, Arc::new(AtomicBool::new(false)), is_admin);
-        let snap = memory::capture_snapshot(HISTORY_LEN).expect("snapshot in test");
-        let base = snap.used_physical_bytes;
-        for i in 0..HISTORY_LEN as u64 {
-            app.in_use_history.push_back(base - (i % 7) * 40 * 1024 * 1024);
-        }
-        app.snapshot = Some(Arc::new(snap));
-        app
+    fn dress(&self, ctx: &egui::Context) {
+        theme::install_fonts(ctx);
+        theme::apply(ctx, &self.theme.palette());
     }
 
-    pub(crate) fn set_theme(&mut self, theme: ThemeMode, ctx: &egui::Context) {
-        self.active_theme = theme;
-        self.config_draft.theme = theme.key().to_string();
-        theme::apply_theme(ctx, &theme.palette());
-        if let Ok(mut g) = self.shared.lock() {
-            g.config.theme = self.config_draft.theme.clone();
+    fn palette(&self) -> Palette {
+        self.theme.palette()
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Settings
+    // --------------------------------------------------------------------------------------------
+
+    /// Changes the settings. Takes effect at once and is written to disk when the mouse button
+    /// is up, so dragging a slider does not write a hundred files.
+    fn change(&mut self, edit: impl FnOnce(&mut AppConfig)) {
+        let mut g = watch::lock(&self.shared);
+        edit(&mut g.config);
+        self.cfg = g.config.clone();
+        g.poke_tray();
+        self.unsaved = true;
+    }
+
+    fn save_settings(&mut self) {
+        self.unsaved = false;
+        if self.demo {
+            return;
         }
-        if let Err(e) = config::save_config(&self.config_draft) {
-            self.set_toast(e, true);
+        if let Err(e) = config::save_config(&self.cfg) {
+            self.say_error(e);
         }
     }
 
-    pub(crate) fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.toast = Some(Toast { message: msg.into(), is_error, created: Instant::now() });
+    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeMode) {
+        self.theme = theme;
+        theme::apply(ctx, &theme.palette());
+        self.change(|c| c.theme = theme.key().to_string());
     }
 
-    /// Closes the window but keeps RamIQ running in the tray. `main` sees the closed window,
-    /// drops this app (GL context, fonts, sampler thread) and waits for the tray to reopen it.
-    pub(crate) fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.hide_requested = true;
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+    // --------------------------------------------------------------------------------------------
+    // Messages
+    // --------------------------------------------------------------------------------------------
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), is_error: false, undo: false, at: Instant::now() });
+    }
+
+    fn say_error(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), is_error: true, undo: false, at: Instant::now() });
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Work on other threads
+    // --------------------------------------------------------------------------------------------
+
+    /// Runs something that acts on the PC. Ignored while another one runs; the buttons that lead
+    /// here are disabled then. `undo` offers an Undo button with the result.
+    fn act(
+        &mut self,
+        ctx: &egui::Context,
+        label: impl Into<String>,
+        undo: bool,
+        rescan: bool,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        if self.demo {
+            return self.say("This is the demo with made-up data. Nothing was changed.");
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(label.into());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = work();
+            // Fails only when the window has been closed; the change itself is done either way.
+            let _ = tx.send(Reply::Done { result, undo, rescan });
+            ctx.request_repaint();
+        });
+    }
+
+    fn clean(&mut self, ctx: &egui::Context, label: &str, opts: TrimOptions) {
+        let shared = Arc::clone(&self.shared);
+        self.act(ctx, label, false, false, move || {
+            let result = trim::run_trim(&opts).map(|out| out.summary());
+            let text = result.as_ref().unwrap_or_else(|e| e).clone();
+            watch::lock(&shared).push_log(format!("By hand: {text}"));
+            result
+        });
+    }
+
+    fn undo(&mut self, ctx: &egui::Context, target: String) {
+        self.act(ctx, "Undoing", false, true, move || undo::revert(&target));
+    }
+
+    fn close_app(&mut self, ctx: &egui::Context, group: &ProcessGroup, title: String) {
+        let name = group.name.clone();
+        self.act(ctx, format!("Closing {title}"), false, false, move || apps::ask_to_close(&name, &title));
+    }
+
+    /// Restarts with admin rights, after Windows has asked the user.
+    fn unlock(&mut self, ctx: &egui::Context) {
+        if self.demo {
+            return self.say("This is the demo with made-up data. Nothing was changed.");
+        }
+        match winapi::relaunch_as_admin() {
+            Ok(()) => {
+                self.quit.store(true, Ordering::SeqCst);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Err(e) => self.say_error(e),
+        }
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.demo {
+            return;
+        }
+        if self.scanning {
+            // The running scan may have read a setting before it changed, so look once more.
+            self.scan_again = true;
+            return;
+        }
+        self.scanning = true;
+        let known: HashSet<String> = self.files.keys().cloned().collect();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || {
+            let scan = audit::scan();
+            let mut paths: Vec<String> = scan
+                .startup
+                .iter()
+                .map(|i| &i.command)
+                .chain(scan.services.iter().map(|s| &s.binary_path))
+                .filter_map(|c| apps::program_of(c))
+                .filter(|p| !known.contains(p))
+                .collect();
+            paths.sort();
+            paths.dedup();
+            if tx.send(Reply::Scan(Box::new(scan))).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+            for part in paths.chunks(12) {
+                let files = part
+                    .iter()
+                    .map(|p| {
+                        let name = p.rsplit('\\').next().unwrap_or(p);
+                        (p.clone(), apps::describe(name, Some(p.clone())))
+                    })
+                    .collect();
+                if tx.send(Reply::Files(files)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        while let Ok(reply) = self.rx.try_recv() {
+            match reply {
+                Reply::Scan(scan) => {
+                    self.scanning = false;
+                    if !scan.errors.is_empty() {
+                        self.say_error(format!("Some things could not be read. {}", scan.errors.join(". ")));
+                    }
+                    self.accept_scan(*scan);
+                    if std::mem::take(&mut self.scan_again) {
+                        self.start_scan(ctx);
+                    }
+                }
+                Reply::Files(files) => {
+                    for (path, info) in files {
+                        let face = make_face(ctx, info);
+                        self.files.insert(path, face);
+                    }
+                }
+                Reply::Done { result, undo, rescan } => {
+                    self.busy = None;
+                    match result {
+                        Ok(text) => {
+                            self.say(text);
+                            if let Some(t) = &mut self.toast {
+                                t.undo = undo;
+                            }
+                        }
+                        Err(e) => self.say_error(e),
+                    }
+                    if rescan {
+                        self.start_scan(ctx);
+                    }
+                    self.last_ask = None; // take a fresh snapshot now
+                }
+            }
+        }
+        let mut news = Vec::new();
+        if let Some(s) = &mut self.sampler {
+            while let Ok(live) = s.answers.try_recv() {
+                s.waiting &= !matches!(live, Live::Snapshot(..));
+                news.push(live);
+            }
+        }
+        for live in news {
+            match live {
+                Live::Snapshot(Ok(snap), eco) => {
+                    self.eco = eco;
+                    self.accept_snapshot(*snap);
+                }
+                Live::Snapshot(Err(e), _) => self.say_error(e),
+                Live::Faces(faces) => {
+                    for (key, info) in faces {
+                        let face = make_face(ctx, info);
+                        self.faces.insert(key, face);
+                    }
+                    self.recount();
+                }
+            }
+        }
+    }
+
+    fn accept_scan(&mut self, scan: Scan) {
+        self.startup_view.keep_order(&scan, self.snap.as_deref());
+        self.system_view.adopt(&scan);
+        self.scan = Some(Arc::new(scan));
+        self.recount();
     }
 
     fn accept_snapshot(&mut self, snap: MemorySnapshot) {
-        if let Ok(mut g) = self.shared.lock() {
-            g.last_used_pct = snap.used_pct;
-            g.last_avail_bytes = snap.available_physical_bytes;
-            g.last_total_bytes = snap.total_physical_bytes;
-        }
-        if self.in_use_history.len() >= HISTORY_LEN {
-            self.in_use_history.pop_front();
-        }
-        self.in_use_history.push_back(snap.used_physical_bytes);
-        self.snapshot = Some(Arc::new(snap));
-    }
-
-    /// Asks the sampler for a fresh snapshot (no-op while one is being taken).
-    pub(crate) fn request_live_refresh(&mut self) {
-        let Some(live) = self.live.as_mut() else { return };
-        if live.in_flight {
-            return;
-        }
-        match live.request.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => live.in_flight = true,
-            Err(TrySendError::Disconnected(())) => {
-                self.live = None;
-                self.set_toast("The live memory sampler stopped unexpectedly. Reopen RamIQ.", true);
+        for g in &snap.groups {
+            let trail = self.trails.entry(g.key.clone()).or_default();
+            trail.push_back(g.ram_bytes);
+            if trail.len() > TRAIL_LEN {
+                trail.pop_front();
             }
         }
-        self.last_live_request = Some(Instant::now());
+        // Programs that ended leave the list and give up their selection.
+        let running: HashSet<&str> = snap.groups.iter().map(|g| g.key.as_str()).collect();
+        self.trails.retain(|key, _| running.contains(key.as_str()));
+        if self.memory_view.selected.as_ref().is_some_and(|s| !running.contains(s.as_str())) {
+            self.memory_view.selected = None;
+        }
+        self.snap = Some(Arc::new(snap));
+        self.recount();
     }
 
-    fn drain_live(&mut self) {
-        let mut received = Vec::new();
-        if let Some(live) = self.live.as_mut() {
-            while let Ok(r) = live.results.try_recv() {
-                live.in_flight = false;
-                received.push(r);
-            }
-        }
-        for r in received {
-            match r {
-                Ok(snap) => self.accept_snapshot(snap),
-                Err(e) => self.set_toast(format!("Could not read memory counters: {e}"), true),
-            }
-        }
+    /// Works out everything that depends on more than one source.
+    fn recount(&mut self) {
+        let Some(snap) = self.snap.clone() else { return };
+        self.parts = Breakdown::of(&snap, |g| self.is_windows(&g.key));
+        let growing = watch::lock(&self.shared).growing.clone();
+        self.findings = audit::findings(&snap, self.scan.as_deref(), &growing, |key| self.title(key));
     }
 
-    /// Full startup, services, pagefile and memory scan on a worker thread.
-    pub(crate) fn spawn_full_scan(&mut self, show_toast: bool) {
-        if self.busy_label.is_some() {
-            return;
-        }
-        self.busy_label = Some("Scanning".to_string());
-        let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            let startup_items = startup::list_startup_items();
-            let third_party_services = services::list_services(true);
-            let undo_entries = undo::load_history();
-            let startup_task_installed = watch::is_startup_task_installed();
-            let snapshot = memory::capture_snapshot(0);
-            let audit_report = match (&snapshot, &third_party_services) {
-                (Ok(s), Ok(svcs)) => audit::build_audit(s.clone(), &startup_items, svcs).ok(),
-                _ => None,
-            };
-            let snapshot = snapshot.map(|mut s| {
-                s.top_processes.truncate(HISTORY_LEN);
-                s
-            });
-            let _ = tx.send(BgResult::FullScan {
-                snapshot,
-                audit_report,
-                startup_items,
-                third_party_services,
-                undo_entries,
-                startup_task_installed,
-                toast_on_done: show_toast.then(|| "Scan complete.".to_string()),
-            });
-        });
+    fn is_windows(&self, key: &str) -> bool {
+        self.faces.get(key).map_or_else(|| apps::is_protected_name(key), |f| f.info.is_windows)
     }
 
-    /// Runs Smart Quick Clean on a worker thread.
-    pub(crate) fn trigger_quick_clean(&mut self) {
-        self.spawn_trim_job("Cleaning", TrimOptions::smart_quick_clean());
-    }
-
-    pub(crate) fn spawn_trim_job(&mut self, label: &str, opts: TrimOptions) {
-        if self.busy_label.is_some() {
-            return;
-        }
-        self.busy_label = Some(label.to_string());
-        let tx = self.bg_tx.clone();
-        let shared = Arc::clone(&self.shared);
-        thread::spawn(move || {
-            let res = trim::run_trim(&opts);
-            if let Ok(ref out) = res {
-                if let Ok(mut g) = shared.lock() {
-                    let s = out.summary();
-                    g.last_trigger_summary = Some(s.clone());
-                    g.push_log(format!("Manual Clean: {s}"));
-                }
-            }
-            let _ = tx.send(BgResult::QuickClean(res));
-        });
-    }
-
-    /// Runs any blocking Win32 mutation off the UI thread.
-    pub(crate) fn spawn_bg_action(
-        &mut self,
-        label: &str,
-        refresh_full: bool,
-        refresh_memory_only: bool,
-        task: impl FnOnce() -> Result<String, String> + Send + 'static,
-    ) {
-        if self.busy_label.is_some() {
-            return;
-        }
-        self.busy_label = Some(label.to_string());
-        let tx = self.bg_tx.clone();
-        thread::spawn(move || {
-            let result = task();
-            let _ = tx.send(BgResult::ActionDone { result, refresh_full, refresh_memory_only });
-        });
-    }
-
-    pub(crate) fn save_and_sync_config(&mut self, toast_msg: &str) {
-        if let Ok(mut g) = self.shared.lock() {
-            g.config = self.config_draft.clone();
-        }
-        match config::save_config(&self.config_draft) {
-            Ok(()) => self.set_toast(toast_msg, false),
-            Err(e) => self.set_toast(e, true),
+    /// The name people know a program by.
+    fn title(&self, key: &str) -> String {
+        match self.faces.get(key) {
+            Some(f) => f.info.title.clone(),
+            None => crate::format::sentence(key.strip_suffix(".exe").unwrap_or(key)),
         }
     }
 
-    fn drain_bg_results(&mut self) {
-        while let Ok(msg) = self.bg_rx.try_recv() {
-            self.busy_label = None;
-            match msg {
-                BgResult::FullScan {
-                    snapshot,
-                    audit_report,
-                    startup_items,
-                    third_party_services,
-                    undo_entries,
-                    startup_task_installed,
-                    toast_on_done,
-                } => {
-                    // A failed source is reported, never replaced with an empty list.
-                    let mut errors = Vec::new();
-                    match snapshot {
-                        Ok(s) => self.accept_snapshot(s),
-                        Err(e) => errors.push(format!("memory: {e}")),
-                    }
-                    match third_party_services {
-                        Ok(s) => self.third_party_services = s,
-                        Err(e) => errors.push(format!("services: {e}")),
-                    }
-                    match undo_entries {
-                        Ok(u) => self.undo_entries = u,
-                        Err(e) => errors.push(format!("history: {e}")),
-                    }
-                    if let Some(rep) = audit_report {
-                        self.audit_report = Some(rep);
-                    }
-                    self.startup_items = startup_items;
-                    self.startup_task_installed = startup_task_installed;
-                    if !errors.is_empty() {
-                        self.set_toast(format!("Scan incomplete. {}", errors.join("; ")), true);
-                    } else if let Some(t) = toast_on_done {
-                        self.set_toast(t, false);
-                    }
-                }
-                BgResult::QuickClean(res) => match res {
-                    Ok(out) => {
-                        self.set_toast(out.summary(), false);
-                        self.last_clean = Some(CleanResult { outcome: out, at: Instant::now() });
-                        self.request_live_refresh();
-                    }
-                    Err(e) => self.set_toast(e, true),
-                },
-                BgResult::ActionDone { result, refresh_full, refresh_memory_only } => {
-                    match result {
-                        Ok(msg) => self.set_toast(msg, false),
-                        Err(e) => self.set_toast(e, true),
-                    }
-                    if refresh_full {
-                        self.spawn_full_scan(false);
-                    } else if refresh_memory_only {
-                        self.request_live_refresh();
-                    }
-                }
-            }
-        }
+    /// Running apps the user may act on, as (file name, title), for the app pickers.
+    fn running_apps(&self) -> Vec<(String, String)> {
+        let Some(snap) = &self.snap else { return Vec::new() };
+        snap.groups
+            .iter()
+            .filter(|g| self.faces.get(&g.key).is_some_and(|f| !f.info.off_limits))
+            .map(|g| (g.name.clone(), self.title(&g.key)))
+            .collect()
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        let tabs = [Tab::Home, Tab::Startup, Tab::Services, Tab::AutoPilot, Tab::Tuning, Tab::History];
-        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
-        let (rescan, clean, theme_toggle, sidebar, tab) = ctx.input(|i| {
-            let cmd = i.modifiers.command;
+    // --------------------------------------------------------------------------------------------
+    // Frame
+    // --------------------------------------------------------------------------------------------
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let (page, rescan, clean, theme, find, escape) = ctx.input(|i| {
+            let ctrl = i.modifiers.command;
+            let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
             (
-                i.key_pressed(Key::F5) || (cmd && i.key_pressed(Key::R)),
-                cmd && i.modifiers.shift && i.key_pressed(Key::C),
-                cmd && i.key_pressed(Key::T),
-                cmd && i.key_pressed(Key::B),
-                keys.iter().position(|k| cmd && i.key_pressed(*k)),
+                digits.iter().position(|k| ctrl && i.key_pressed(*k)).map(|n| Page::ALL[n]),
+                i.key_pressed(Key::F5) || (ctrl && i.key_pressed(Key::R)),
+                // egui turns every Ctrl+C, with Shift too, into a copy event without a key.
+                i.modifiers.shift && i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                ctrl && i.key_pressed(Key::T),
+                ctrl && i.key_pressed(Key::F),
+                i.key_pressed(Key::Escape),
             )
         });
+        if let Some(page) = page {
+            self.page = page;
+        }
         if rescan {
-            self.spawn_full_scan(true);
-        } else if clean {
-            self.trigger_quick_clean();
-        } else if theme_toggle {
-            self.set_theme(self.active_theme.toggled(), ctx);
-        } else if sidebar {
-            self.config_draft.sidebar_compact = !self.config_draft.sidebar_compact;
-            if let Err(e) = config::save_config(&self.config_draft) {
-                self.set_toast(e, true);
-            }
-        } else if let Some(i) = tab {
-            self.tab = tabs[i];
+            self.last_ask = None;
+            self.start_scan(ctx);
+        }
+        if clean && !ctx.wants_keyboard_input() {
+            self.clean(ctx, "Cleaning", TrimOptions::smart_quick_clean());
+        }
+        if theme {
+            self.set_theme(ctx, self.theme.toggled());
+        }
+        self.focus_search = find;
+        if escape && !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open()) {
+            self.memory_view.selected = None;
         }
     }
 
-    /// Draws the whole window (shared by the live app and the headless tests).
-    pub(crate) fn render_shell(&mut self, ctx: &egui::Context) {
-        let p = self.active_theme.palette();
-        let compact_t = ctx.animate_bool_with_time_and_easing(
-            egui::Id::new("sidebar_compact"),
-            self.config_draft.sidebar_compact,
-            0.18,
-            egui::emath::easing::cubic_out,
-        );
-        let sidebar_w = egui::lerp(chrome::SIDEBAR_W..=chrome::SIDEBAR_W_COMPACT, compact_t);
-        // Labels hide as soon as the rail is narrower than they need.
-        let compact = compact_t > 0.5;
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(p.bg))
-            .show(ctx, |ui| {
-                let layout = chrome::shell_layout(ui.max_rect(), sidebar_w);
-                chrome::render_sidebar(self, ui, ctx, &p, layout.sidebar, compact);
-                chrome::render_title_bar(self, ui, ctx, &p, layout.title_bar);
-
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(layout.content), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("page", self.tab as u8))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::none()
-                                .inner_margin(Margin { left: sp::XXL, right: sp::XXL, top: sp::SM, bottom: sp::XXL })
-                                .show(ui, |ui| {
-                                    // Cap line length on very wide windows so content stays readable.
-                                    let max_w = 1120.0_f32.min(ui.available_width());
-                                    ui.set_max_width(max_w);
-                                    self.render_toast(ui, &p);
-                                    match self.tab {
-                                        Tab::Home => views::home::render(self, ui, &p),
-                                        Tab::Startup => views::startup::render(self, ui, &p),
-                                        Tab::Services => views::services::render(self, ui, &p),
-                                        Tab::AutoPilot => views::autopilot::render(self, ui, &p),
-                                        Tab::Tuning => views::tuning::render(self, ui, &p),
-                                        Tab::History => views::history::render(self, ui, &p),
-                                    }
-                                });
-                        });
-                });
-            });
-    }
-
-    fn render_toast(&mut self, ui: &mut egui::Ui, p: &theme::ThemePalette) {
-        let Some(toast) = &self.toast else { return };
-        let (color, icon) = if toast.is_error { (p.crit, Icon::Alert) } else { (p.good, Icon::Check) };
-        let message = toast.message.clone();
-        if widgets::banner(ui, p, color, icon, &message) {
-            self.toast = None;
-        }
-        ui.add_space(sp::LG);
+    /// Remembers the window for next time.
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let (rect, maximized) = ctx.input(|i| (i.screen_rect(), i.viewport().maximized.unwrap_or(false)));
+        let last = self.cfg.window;
+        // A maximized window keeps the size it will return to.
+        let (width, height) = match last {
+            Some(w) if maximized => (w.width, w.height),
+            _ if maximized => (START_SIZE[0], START_SIZE[1]),
+            _ => (rect.width(), rect.height()),
+        };
+        self.change(|c| c.window = Some(WindowSize { width, height, maximized }));
+        self.save_settings();
     }
 }
 
-impl eframe::App for RamIQApp {
+/// Uploads the icon and finds its main colour.
+fn make_face(ctx: &egui::Context, info: AppInfo) -> Face {
+    let mut color = Color32::from_gray(120);
+    let icon = info.icon.as_ref().map(|px| {
+        color = main_color(&px.rgba);
+        let image = egui::ColorImage::from_rgba_unmultiplied([px.width, px.height], &px.rgba);
+        // Mipmaps keep a 48 px icon clean when it is drawn at 18.
+        let options = egui::TextureOptions {
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..egui::TextureOptions::LINEAR
+        };
+        ctx.load_texture(&info.title, image, options)
+    });
+    Face { info, icon, color }
+}
+
+/// The average colour, with vivid pixels counting far more than grey ones: a white icon with a
+/// small red mark should read as red.
+fn main_color(rgba: &[u8]) -> Color32 {
+    let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+    for px in rgba.chunks_exact(4).filter(|px| px[3] > 128) {
+        let (hi, lo) = (px[..3].iter().max().unwrap_or(&0), px[..3].iter().min().unwrap_or(&0));
+        let vivid = (hi - lo) as f32 / 255.0;
+        let w = 0.02 + vivid * vivid;
+        for (s, v) in sum.iter_mut().zip(px) {
+            *s += *v as f32 * w;
+        }
+        weight += w;
+    }
+    if weight <= 0.0 {
+        return Color32::from_gray(120);
+    }
+    Color32::from_rgb((sum[0] / weight) as u8, (sum[1] / weight) as u8, (sum[2] / weight) as u8)
+}
+
+impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) {
-            let to_tray = self.hide_requested || self.config_draft.minimize_to_tray_on_close;
-            if !to_tray {
-                self.quit_flag.store(true, Ordering::SeqCst);
+            self.note_window(ctx);
+            if !self.cfg.minimize_to_tray_on_close {
+                self.quit.store(true, Ordering::SeqCst);
             }
-            // Either way the window closes; `main` decides whether to park in the tray.
+            return; // `main` decides what happens after the window is gone
+        }
+        self.receive(ctx);
+        {
+            // The tray can switch Auto-Pilot, and other threads leave warnings here.
+            let mut g = watch::lock(&self.shared);
+            if !self.unsaved {
+                self.cfg = g.config.clone();
+            }
+            if let Some(text) = g.warning.take() {
+                drop(g);
+                self.say_error(text);
+            }
+        }
+        self.shortcuts(ctx);
+        shell::resize_edges(ctx);
+        self.render(ctx);
+
+        if self.unsaved && !ctx.input(|i| i.pointer.any_down()) {
+            self.save_settings();
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !minimized && self.last_ask.is_none_or(|t| t.elapsed() >= LIVE_EVERY) {
+            self.ask_for_snapshot();
+        }
+        ctx.request_repaint_after(LIVE_EVERY);
+    }
+}
+
+impl App {
+    fn ask_for_snapshot(&mut self) {
+        self.last_ask = Some(Instant::now());
+        let Some(s) = &mut self.sampler else { return };
+        if s.waiting {
             return;
         }
-
-        self.drain_bg_results();
-        self.drain_live();
-        self.handle_shortcuts(ctx);
-
-        if self.last_live_request.map_or(true, |t| t.elapsed() >= LIVE_INTERVAL) {
-            self.request_live_refresh();
+        match s.ask.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => s.waiting = true,
+            Err(TrySendError::Disconnected(())) => {
+                self.sampler = None;
+                self.say_error("Reading memory stopped unexpectedly. Close and open RamIQ to start it again.");
+            }
         }
-
-        // Errors stay until dismissed; confirmations fade after 8 s.
-        if self.toast.as_ref().is_some_and(|t| !t.is_error && t.created.elapsed() >= Duration::from_secs(8)) {
-            self.toast = None;
-        }
-        if self.last_clean.as_ref().is_some_and(|c| c.at.elapsed() >= Duration::from_secs(30)) {
-            self.last_clean = None;
-        }
-
-        // The tray can flip Auto-Pilot while the window is open.
-        if let Ok(g) = self.shared.lock() {
-            self.config_draft.watchdog_enabled = g.config.watchdog_enabled;
-        }
-
-        chrome::handle_frameless_resize(ctx);
-        self.render_shell(ctx);
-
-        // Wake for the next live sample; the sampler also wakes us when data arrives.
-        ctx.request_repaint_after(if self.busy_label.is_some() {
-            Duration::from_millis(100)
-        } else {
-            LIVE_INTERVAL
-        });
     }
 }
 
@@ -596,25 +667,45 @@ mod tests {
     use egui::{Pos2, Rect, Vec2};
 
     #[test]
-    fn headless_ui_renders_all_tabs_themes_and_sizes_without_panic() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            for compact in [false, true] {
-                for size in [Vec2::new(1180.0, 760.0), Vec2::new(880.0, 580.0), Vec2::new(2560.0, 1440.0)] {
-                    let ctx = egui::Context::default();
-                    theme::install_fonts(&ctx);
-                    theme::apply_theme(&ctx, &mode.palette());
-                    let mut app = RamIQApp::new_for_test(mode, false, compact);
-                    app.set_toast("Smoke toast message that wraps cleanly across narrow widths", false);
-                    for tab in [Tab::Home, Tab::Startup, Tab::Services, Tab::AutoPilot, Tab::Tuning, Tab::History] {
-                        app.tab = tab;
-                        let raw_input = egui::RawInput {
+    fn every_page_draws_in_both_themes_at_every_size() {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for size in [Vec2::from(MIN_SIZE), Vec2::from(START_SIZE), Vec2::new(2560.0, 1440.0)] {
+                let ctx = egui::Context::default();
+                let mut app = demo::app(&ctx, theme, true);
+                app.say("A message that is long enough to need more than one line in a narrow window");
+                for page in Page::ALL {
+                    app.page = page;
+                    // Twice, because egui sizes some things from the frame before.
+                    for _ in 0..2 {
+                        let input = egui::RawInput {
                             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                             ..Default::default()
                         };
-                        let _ = ctx.run(raw_input, |ctx| app.render_shell(ctx));
+                        let _ = ctx.run(input, |ctx| app.render(ctx));
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_empty_window_draws_before_any_data_arrives() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Mutex::new(WatchShared::new(AppConfig::default())));
+        let mut app = App::with_state(shared, Arc::new(AtomicBool::new(false)), false);
+        app.dress(&ctx);
+        for page in Page::ALL {
+            app.page = page;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+        }
+    }
+
+    #[test]
+    fn a_small_vivid_mark_decides_the_colour() {
+        let mut icon = [250u8, 250, 250, 255].repeat(90);
+        icon.extend([220u8, 20, 30, 255].repeat(10));
+        let c = main_color(&icon);
+        assert!(c.r() > 180 && c.g() < 110, "{c:?}");
+        assert_eq!(main_color(&[0; 16]), Color32::from_gray(120), "fully transparent");
     }
 }

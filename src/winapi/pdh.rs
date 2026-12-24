@@ -73,9 +73,15 @@ impl PdhReader {
                 };
                 let gs =
                     PdhGetFormattedCounterValue(self.counters[i], PDH_FMT_LARGE, null_mut(), &mut val);
-                if gs == 0 && val.large_value >= 0 {
-                    values[i] = val.large_value as u64;
+                // A counter that cannot be read is an error. Reporting 0 would draw all of the
+                // cache as free memory.
+                if gs != 0 || val.c_status > 1 || val.large_value < 0 {
+                    return Err(format!(
+                        "Windows did not return its memory counters (0x{:08X})",
+                        if gs != 0 { gs as u32 } else { val.c_status }
+                    ));
                 }
+                values[i] = val.large_value as u64;
             }
 
             Ok(StandbyBreakdown {

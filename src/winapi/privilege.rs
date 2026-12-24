@@ -78,7 +78,7 @@ pub fn enable_privilege(privilege_name: &str) -> Result<(), String> {
         // privilege wasn't assigned! You MUST check GetLastError() == 0 (ERROR_SUCCESS).
         if ok == 0 || err != 0 {
             return Err(format!(
-                "Could not enable {privilege_name} (Win32 error {err}). Click 'Unlock Full Control' in the RamIQ sidebar."
+                "Could not enable {privilege_name} (Win32 error {err}). Click Unlock at the top right."
             ));
         }
         Ok(())

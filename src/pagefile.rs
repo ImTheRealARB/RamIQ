@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use serde::Serialize;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_MULTI_SZ,
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Registry::{
 
 use crate::services::{self, SysMainStatus};
 use crate::undo::{self, UndoAction};
-use crate::{format, memory, winapi};
+use crate::{format, memory, store, winapi};
 
 const MEM_MGMT_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 const PAGING_FILES_VALUE: &str = "PagingFiles";
@@ -33,23 +34,22 @@ pub struct KernelMemoryFlags {
     pub large_system_cache: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PagefileReport {
     pub auto_managed: bool,
     pub configured_entries: Vec<String>,
     pub live_files: Vec<PagefileEntry>,
     pub drives: Vec<DriveSummary>,
-    pub commit_total_bytes: u64,
-    pub commit_limit_bytes: u64,
     pub total_physical_bytes: u64,
     pub memory_flags: KernelMemoryFlags,
     pub sysmain: SysMainStatus,
-    pub compressed_bytes: u64,
     pub wsl_config_exists: bool,
     pub wsl_config_path: Option<String>,
     pub wsl_current_memory: Option<String>,
     pub wsl_auto_reclaim: Option<String>,
     pub advice: Vec<String>,
+    /// Sources that could not be read, in words. The page shows them instead of guessing.
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,24 +176,22 @@ pub fn set_memory_mgmt_dword(
     }
     if !winapi::is_admin() {
         return Err(
-            "Modifying kernel memory flags requires Administrator privileges. Click 'Unlock Full Control' in the sidebar."
+            "Modifying kernel memory flags requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
 
     let prev = read_mem_mgmt_dword(value_name);
-    restore_memory_mgmt_dword(value_name, Some(new_val))?;
-    let id = undo::record(
+    undo::journaled(
         format!("Set {friendly_label} ({value_name}) to {new_val}"),
         UndoAction::MemoryMgmtDword {
             value_name: value_name.to_string(),
             previous_value: prev,
         },
+        || restore_memory_mgmt_dword(value_name, Some(new_val)),
     )?;
 
-    Ok(format!(
-        "Updated `{friendly_label}` (reboot to apply). Saved to Undo History (#{id})."
-    ))
+    Ok(format!("{friendly_label}: saved. Restart Windows to apply it."))
 }
 
 /// Restores an allowlisted Memory Management DWORD (used by Undo).
@@ -224,7 +222,8 @@ pub fn restore_memory_mgmt_dword(value_name: &str, previous: Option<u32>) -> Res
             None => RegDeleteValueW(hkey, wide_val.as_ptr()),
         };
         RegCloseKey(hkey);
-        if res != 0 {
+        // Removing a value that is already gone is a success.
+        if res != 0 && !(previous.is_none() && res == ERROR_FILE_NOT_FOUND) {
             return Err(format!("Registry update for `{value_name}` failed (error {res})"));
         }
     }
@@ -283,10 +282,18 @@ pub fn restore_paging_files_registry(entries: &[String]) -> Result<(), String> {
 }
 
 /// Builds a complete pagefile, SysMain, kernel flag, and WSL2 tuning report.
-/// Reuses an existing `MemorySnapshot` so `run_audit()` never scans processes twice.
-pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> PagefileReport {
-    let configured = read_paging_files_registry().unwrap_or_default();
-    let live = winapi::query_live_pagefiles(snap.page_size).unwrap_or_default();
+pub fn inspect_pagefile(snap: &memory::QuickMemoryStats) -> PagefileReport {
+    let mut errors = Vec::new();
+    let configured = read_paging_files_registry().unwrap_or_else(|e| {
+        errors.push(e);
+        Vec::new()
+    });
+    let live = winapi::query_live_pagefiles(snap.page_size).unwrap_or_else(|e| {
+        errors.push(e);
+        Vec::new()
+    });
+    // "No page file" is alarming advice, so it is only given when the reading itself worked.
+    let read_ok = errors.is_empty();
 
     // Windows stores `?:\pagefile.sys` (all drives) OR `<drive>:\pagefile.sys 0 0` (system-managed on one drive)
     let auto_managed = configured.iter().any(|s| {
@@ -329,7 +336,13 @@ pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> Pagefile
     let wsl_exists = wsl_path.as_ref().map(|p| p.exists()).unwrap_or(false);
     let (wsl_current_memory, wsl_auto_reclaim) = if wsl_exists {
         if let Some(p) = &wsl_path {
-            parse_wslconfig_summary(&std::fs::read_to_string(p).unwrap_or_default())
+            match std::fs::read_to_string(p) {
+                Ok(raw) => parse_wslconfig_summary(&raw),
+                Err(e) => {
+                    errors.push(format!("Could not read {}: {e}", p.display()));
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         }
@@ -340,9 +353,11 @@ pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> Pagefile
     let mut advice = Vec::new();
     const GB: u64 = 1024 * 1024 * 1024;
 
-    if live_files.is_empty() {
+    if !read_ok {
+        // Nothing sensible to advise; the errors are shown instead.
+    } else if live_files.is_empty() {
         advice.push(
-            "No page file is active. Apps can fail with out-of-memory errors under load. Choose Automatic below."
+            "No page file is active. Apps can fail with out-of-memory errors under load. Let Windows manage it."
                 .to_string(),
         );
     } else {
@@ -363,7 +378,7 @@ pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> Pagefile
             ));
         } else if total_pf < 4 * GB {
             advice.push(format!(
-                "The page file is small ({}). If apps fail under load, switch to Automatic or raise the maximum.",
+                "The page file is small ({}). If apps fail under load, let Windows manage it or raise the maximum.",
                 format::fmt_bytes(total_pf)
             ));
         } else if auto_managed {
@@ -378,17 +393,15 @@ pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> Pagefile
         configured_entries: configured,
         live_files,
         drives,
-        commit_total_bytes: snap.commit_total_bytes,
-        commit_limit_bytes: snap.commit_limit_bytes,
         total_physical_bytes: snap.total_physical_bytes,
         memory_flags,
         sysmain,
-        compressed_bytes: snap.compressed_bytes,
         wsl_config_exists: wsl_exists,
         wsl_config_path: wsl_path.map(|p| p.display().to_string()),
         wsl_current_memory,
         wsl_auto_reclaim,
         advice,
+        errors,
     }
 }
 
@@ -396,24 +409,22 @@ pub fn inspect_pagefile_with_snapshot(snap: &memory::MemorySnapshot) -> Pagefile
 pub fn set_auto() -> Result<String, String> {
     if !winapi::is_admin() {
         return Err(
-            "Modifying pagefile requires Administrator privileges. Click 'Unlock Full Control' in the sidebar."
+            "Modifying pagefile requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
     let prev = read_paging_files_registry()?;
     let target = vec![r"?:\pagefile.sys".to_string()];
 
-    restore_paging_files_registry(&target)?;
-    let id = undo::record(
-        "Set pagefile to Windows System-Managed".to_string(),
+    undo::journaled(
+        "Let Windows manage the page file".to_string(),
         UndoAction::PagefileConfig {
             previous_paging_files: prev,
         },
+        || restore_paging_files_registry(&target),
     )?;
 
-    Ok(format!(
-        "Pagefile set to System-Managed (reboot to apply). Saved to Undo History (#{id})."
-    ))
+    Ok("Windows will manage the page file after the next restart.".to_string())
 }
 
 /// Validates custom pagefile parameters (used by both GUI and unit tests).
@@ -463,7 +474,7 @@ pub fn set_custom(drive: &str, initial_mb: u32, max_mb: u32) -> Result<String, S
 
     let snap = memory::capture_quick_stats()?;
     let existing_on_drive: u64 = winapi::query_live_pagefiles(snap.page_size)
-        .unwrap_or_default()
+        ?
         .into_iter()
         .filter(|pf| {
             pf.path
@@ -484,139 +495,123 @@ pub fn set_custom(drive: &str, initial_mb: u32, max_mb: u32) -> Result<String, S
 
     if !winapi::is_admin() {
         return Err(
-            "Modifying pagefile requires Administrator privileges. Click 'Unlock Full Control' in the sidebar."
+            "Modifying pagefile requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
 
     let prev = read_paging_files_registry()?;
-    restore_paging_files_registry(&[entry.clone()])?;
-    let id = undo::record(
+    let next = replace_drive_entry(&prev, &entry);
+    undo::journaled(
         format!("Set custom pagefile `{entry}`"),
         UndoAction::PagefileConfig {
             previous_paging_files: prev,
         },
+        || restore_paging_files_registry(&next),
     )?;
 
     Ok(format!(
-        "Pagefile set to `{entry}` (reboot to apply). Saved to Undo History (#{id})."
+        "The page file on {drive_prefix} will be {initial_mb} to {max_mb} MB after the next restart."
     ))
 }
 
-/// Parses `memory=` and `autoMemoryReclaim=` values from an existing `.wslconfig`.
+/// The new `PagingFiles` list: `entry` replaces the one on its own drive and page files on other
+/// drives stay as they are. "Windows manages all drives" (`?:\pagefile.sys`) is a single entry for
+/// the whole PC, so choosing a custom size replaces that one too.
+fn replace_drive_entry(existing: &[String], entry: &str) -> Vec<String> {
+    let drive = entry.get(..2).unwrap_or(entry).to_lowercase();
+    let mut out: Vec<String> = existing
+        .iter()
+        .filter(|e| {
+            let e = e.trim().to_lowercase();
+            !e.starts_with('?') && !e.starts_with(&drive)
+        })
+        .cloned()
+        .collect();
+    out.push(entry.to_string());
+    out.sort_by_key(|e| e.to_lowercase());
+    out
+}
+
+/// One line of `.wslconfig`: which section it is in and, for a setting, its lowercase key.
+/// Shared by the reader and the writer so they can never disagree about what a line means.
+fn wslconfig_lines(raw: &str) -> Vec<(String, Option<(String, String)>, &str)> {
+    let mut section = String::new();
+    // Editors that save "UTF-8 with BOM" put an invisible character in front of the first line.
+    raw.trim_start_matches('\u{feff}')
+        .lines()
+        .map(|line| {
+            let text = line.trim();
+            if text.starts_with('[') && text.ends_with(']') {
+                section = text.to_ascii_lowercase();
+                return (section.clone(), None, line);
+            }
+            let comment = text.starts_with('#') || text.starts_with(';');
+            let setting = text
+                .split_once('=')
+                .filter(|_| !comment)
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            (section.clone(), setting, line)
+        })
+        .collect()
+}
+
+/// Reads `memory` (under `[wsl2]`) and `autoMemoryReclaim` (under `[experimental]`), the sections
+/// Microsoft documents: https://learn.microsoft.com/windows/wsl/wsl-config
 pub fn parse_wslconfig_summary(raw: &str) -> (Option<String>, Option<String>) {
     let mut mem = None;
     let mut reclaim = None;
-    let mut in_wsl2 = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_wsl2 = trimmed.eq_ignore_ascii_case("[wsl2]");
-            continue;
-        }
-        if in_wsl2 {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if key == "memory" {
-                    mem = Some(val);
-                } else if key == "automemoryreclaim" {
-                    reclaim = Some(val);
-                }
-            }
+    for (section, setting, _) in wslconfig_lines(raw) {
+        match (section.as_str(), setting) {
+            ("[wsl2]", Some((key, value))) if key == "memory" => mem = Some(value),
+            ("[experimental]", Some((key, value))) if key == "automemoryreclaim" => reclaim = Some(value),
+            _ => {}
         }
     }
     (mem, reclaim)
 }
 
-/// Pure helper that inserts or updates `memory=` and `autoMemoryReclaim=gradual` inside `[wsl2]`
-/// while preserving all other sections and keys intact.
+/// Pure helper that sets `memory` in `[wsl2]` and makes sure `autoMemoryReclaim` is set in
+/// `[experimental]`, keeping every other line as it was. A reclaim mode the user already chose is
+/// kept; the copy that v0.4 and earlier wrote under `[wsl2]`, where WSL ignores it, is removed.
 pub fn apply_wslconfig_edit(existing: Option<&str>, memory_gb: u32) -> String {
-    let gb = memory_gb.clamp(2, 64);
-    let mem_line = format!("memory={gb}GB");
-    let reclaim_line = "autoMemoryReclaim=gradual".to_string();
+    let mem_line = format!("memory={}GB", memory_gb.clamp(2, 64));
+    let raw = existing.unwrap_or("# Written by RamIQ. By default WSL may use half of this PC's memory.\n");
+    let lines = wslconfig_lines(raw);
+    let has = |section: &str| lines.iter().any(|(s, setting, _)| s == section && setting.is_none());
+    let has_reclaim = parse_wslconfig_summary(raw).1.is_some();
 
-    let Some(raw) = existing else {
-        return format!(
-            "# Managed by RamIQ to prevent WSL2 / Docker from grabbing 50% of host RAM\n\
-             [wsl2]\n\
-             {mem_line}\n\
-             {reclaim_line}\n"
-        );
-    };
-
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut seen_wsl2 = false;
-    let mut in_wsl2 = false;
-    let mut wrote_mem = false;
-    let mut wrote_reclaim = false;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_wsl2 {
-                if !wrote_mem {
-                    out_lines.push(mem_line.clone());
-                    wrote_mem = true;
-                }
-                if !wrote_reclaim {
-                    out_lines.push(reclaim_line.clone());
-                    wrote_reclaim = true;
-                }
-            }
-            in_wsl2 = trimmed.eq_ignore_ascii_case("[wsl2]");
-            if in_wsl2 {
-                seen_wsl2 = true;
-            }
-            out_lines.push(line.to_string());
-            continue;
+    let mut out: Vec<String> = Vec::new();
+    for (section, setting, line) in &lines {
+        let key = setting.as_ref().map(|(k, _)| k.as_str());
+        if section == "[wsl2]" && matches!(key, Some("memory") | Some("automemoryreclaim")) {
+            continue; // written again below, right under the section title
         }
-
-        if in_wsl2 {
-            if let Some((k, _)) = trimmed.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                if key == "memory" {
-                    if !wrote_mem {
-                        out_lines.push(mem_line.clone());
-                        wrote_mem = true;
-                    }
-                    continue;
-                }
-                if key == "automemoryreclaim" {
-                    if !wrote_reclaim {
-                        out_lines.push(reclaim_line.clone());
-                        wrote_reclaim = true;
-                    }
-                    continue;
-                }
-            }
+        out.push(line.to_string());
+        let is_title = setting.is_none() && line.trim().eq_ignore_ascii_case(section) && !section.is_empty();
+        if is_title && section == "[wsl2]" && !out.contains(&mem_line) {
+            out.push(mem_line.clone());
         }
-        out_lines.push(line.to_string());
+        if is_title && section == "[experimental]" && !has_reclaim {
+            out.push(RECLAIM_LINE.to_string());
+        }
     }
-
-    if in_wsl2 {
-        if !wrote_mem {
-            out_lines.push(mem_line.clone());
+    for (section, line, needed) in
+        [("[wsl2]", mem_line.as_str(), true), ("[experimental]", RECLAIM_LINE, !has_reclaim)]
+    {
+        if needed && !has(section) {
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push(section.to_string());
+            out.push(line.to_string());
         }
-        if !wrote_reclaim {
-            out_lines.push(reclaim_line.clone());
-        }
-    } else if !seen_wsl2 {
-        if !out_lines.is_empty() && !out_lines.last().unwrap().is_empty() {
-            out_lines.push(String::new());
-        }
-        out_lines.push("[wsl2]".to_string());
-        out_lines.push(mem_line);
-        out_lines.push(reclaim_line);
     }
-
-    let mut joined = out_lines.join("\n");
-    joined.push('\n');
-    joined
+    out.join("\n") + "\n"
 }
+
+/// Lets WSL hand unused memory back to Windows a little at a time while it is idle.
+const RECLAIM_LINE: &str = "autoMemoryReclaim=gradual";
 
 /// Safely creates or updates `%USERPROFILE%\.wslconfig` and records the prior file in Undo History.
 pub fn upsert_wslconfig(memory_gb: u32) -> Result<String, String> {
@@ -634,30 +629,41 @@ pub fn upsert_wslconfig(memory_gb: u32) -> Result<String, String> {
 
     let gb = memory_gb.clamp(2, 64);
     let updated = apply_wslconfig_edit(previous.as_deref(), gb);
-    std::fs::write(&path, updated)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
 
-    let id = undo::record(
+    undo::journaled(
         format!("Set WSL2/Docker RAM cap to {gb} GB in .wslconfig"),
         UndoAction::WslConfig {
             previous_content: previous,
+            written_content: Some(updated.clone()),
         },
+        || store::write_atomic(&path, &updated),
     )?;
 
-    Ok(format!(
-        "Saved `{}` capping WSL2 at {gb} GB (run `wsl --shutdown` to apply). Undo #{id}.",
-        path.display()
-    ))
+    Ok(format!("WSL is limited to {gb} GB from its next start. To apply it now, run: wsl --shutdown"))
 }
 
 /// Restores `%USERPROFILE%\.wslconfig` to its exact previous content or deletes it if newly created.
-pub fn restore_wslconfig(previous: Option<&str>) -> Result<(), String> {
+/// `written` is what RamIQ put there: when the file has been edited since, it is left alone.
+pub fn restore_wslconfig(previous: Option<&str>, written: Option<&str>) -> Result<(), String> {
     let home = std::env::var("USERPROFILE")
         .map_err(|_| "USERPROFILE environment variable is missing".to_string())?;
     let path = PathBuf::from(home).join(".wslconfig");
+    if let Some(written) = written {
+        let now = if path.exists() {
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?
+        } else {
+            String::new()
+        };
+        if now != written {
+            return Err(format!(
+                "{} was edited after RamIQ changed it, so it was left as it is. Edit it by hand to go back.",
+                path.display()
+            ));
+        }
+    }
     match previous {
-        Some(content) => std::fs::write(&path, content)
-            .map_err(|e| format!("Failed to restore {}: {e}", path.display())),
+        Some(content) => store::write_atomic(&path, content),
         None => {
             if path.exists() {
                 std::fs::remove_file(&path)
@@ -688,10 +694,52 @@ mod tests {
         assert!(next.contains("processors=4"));
         assert!(next.contains("swap=2GB"));
         assert!(next.contains("memory=6GB"));
-        assert!(next.contains("autoMemoryReclaim=gradual"));
+        assert!(next.contains("[experimental]\nautoMemoryReclaim=gradual"), "{next}");
 
         let (mem, reclaim) = parse_wslconfig_summary(&next);
         assert_eq!(mem.as_deref(), Some("6GB"));
         assert_eq!(reclaim.as_deref(), Some("gradual"));
+        assert_eq!(apply_wslconfig_edit(Some(&next), 6), next, "saving twice changes nothing");
+    }
+
+    #[test]
+    fn wslconfig_reclaim_moves_to_the_section_wsl_reads() {
+        // v0.4 wrote the key under [wsl2], where WSL ignores it.
+        let old = "[wsl2]\nmemory=8GB\nautoMemoryReclaim=gradual\n\n[experimental]\nsparseVhd=true\n";
+        assert_eq!(parse_wslconfig_summary(old).1, None, "the misplaced key does not count");
+        let next = apply_wslconfig_edit(Some(old), 8);
+        assert_eq!(next.matches("autoMemoryReclaim").count(), 1, "{next}");
+        assert!(next.contains("sparseVhd=true"));
+        assert_eq!(parse_wslconfig_summary(&next).1.as_deref(), Some("gradual"));
+    }
+
+    #[test]
+    fn wslconfig_keeps_the_users_own_reclaim_choice_and_comments() {
+        let own = "# mine\n[experimental]\nautoMemoryReclaim=dropCache\n[wsl2]\n# cores\nprocessors=2\n";
+        let next = apply_wslconfig_edit(Some(own), 4);
+        assert!(next.contains("autoMemoryReclaim=dropCache") && !next.contains("gradual"), "{next}");
+        assert!(next.contains("# mine") && next.contains("# cores") && next.contains("memory=4GB"));
+    }
+
+    #[test]
+    fn wslconfig_with_a_byte_order_mark_gets_no_second_section() {
+        // Notepad's "UTF-8 with BOM" puts an invisible character before the first bracket.
+        let next = apply_wslconfig_edit(Some("\u{feff}[wsl2]\nmemory=8GB\n"), 6);
+        assert_eq!(next.matches("[wsl2]").count(), 1, "{next}");
+        assert!(next.contains("memory=6GB") && !next.contains("8GB"));
+    }
+
+    #[test]
+    fn wslconfig_from_nothing_is_complete() {
+        let (mem, reclaim) = parse_wslconfig_summary(&apply_wslconfig_edit(None, 6));
+        assert_eq!((mem.as_deref(), reclaim.as_deref()), (Some("6GB"), Some("gradual")));
+    }
+
+    #[test]
+    fn a_custom_page_file_keeps_the_other_drives() {
+        let entry = r"C:\pagefile.sys 4096 16384";
+        let two = [r"D:\pagefile.sys 1024 2048".to_string(), r"c:\pagefile.sys 0 0".to_string()];
+        assert_eq!(replace_drive_entry(&two, entry), [entry, r"D:\pagefile.sys 1024 2048"]);
+        assert_eq!(replace_drive_entry(&[r"?:\pagefile.sys".to_string()], entry), [entry]);
     }
 }

@@ -23,7 +23,7 @@ pub fn flush_modified_page_list() -> Result<(), String> {
 fn run_memory_list_command(cmd: i32, label: &str) -> Result<(), String> {
     if !is_admin() {
         return Err(
-            "Kernel memory list operations require Administrator privileges. Click 'Unlock Full Control' in the RamIQ sidebar."
+            "Kernel memory list operations require Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
@@ -51,7 +51,7 @@ fn run_memory_list_command(cmd: i32, label: &str) -> Result<(), String> {
 pub fn combine_physical_memory_pages(page_size: u64) -> Result<u64, String> {
     if !is_admin() {
         return Err(
-            "Physical page combining requires Administrator privileges. Click 'Unlock Full Control' in the RamIQ sidebar."
+            "Physical page combining requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }
@@ -82,7 +82,7 @@ pub fn combine_physical_memory_pages(page_size: u64) -> Result<u64, String> {
 pub fn flush_system_file_cache() -> Result<(), String> {
     if !is_admin() {
         return Err(
-            "Flushing the system file cache requires Administrator privileges. Click 'Unlock Full Control' in the RamIQ sidebar."
+            "Flushing the system file cache requires Administrator privileges. Click Unlock at the top right."
                 .to_string(),
         );
     }

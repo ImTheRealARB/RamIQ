@@ -19,7 +19,9 @@ chrono = { version = "0.4", features = ["clock"] }
 # Direct, zero-overhead Win32 / NTDLL / PDH bindings
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
@@ -30,6 +32,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[features]
+# Runs the window on made-up data and changes nothing on the PC. Only for screenshots:
+#   cargo run --features demo
+demo = []
 
 [profile.release]
 # Keep the standalone .exe compact and fast to launch for friends

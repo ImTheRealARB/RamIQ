@@ -13,47 +13,59 @@
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut, read_unaligned};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LUID, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LUID, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, AllocateAndInitializeSid, CheckTokenMembership, FreeSid,
+    Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+    AdjustTokenPrivileges, AllocateAndInitializeSid, SECURITY_ATTRIBUTES, CheckTokenMembership, FreeSid,
     LookupPrivilegeValueW, SECURITY_NT_AUTHORITY, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW,
+    GetLogicalDrives, QueryDosDeviceW, VerQueryValueW,
 };
 use windows_sys::Win32::System::Memory::SetSystemFileCacheSize;
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, GetPriorityClass, GetProcessInformation,
+    CreateEventW, CreateMutexW, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, GetProcessInformation,
     OpenEventW, OpenProcess, OpenProcessToken, ProcessMemoryPriority, ProcessPowerThrottling,
-    SetEvent, SetPriorityClass, SetProcessInformation, WaitForSingleObject, EVENT_MODIFY_STATE,
-    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+    SetEvent, SetPriorityClass, SetProcessInformation, EVENT_MODIFY_STATE,
+    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION,
     MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW, NORMAL_PRIORITY_CLASS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+    DestroyIcon, EnumWindows, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowThreadProcessId,
+    IsWindowVisible, MsgWaitForMultipleObjectsEx, PostMessageW, PrivateExtractIconsW, GW_OWNER, HICON,
+    ICONINFO, MWMO_INPUTAVAILABLE, QS_ALLINPUT, SW_SHOWNORMAL, WM_CLOSE,
 };
 
+mod files;
 mod instance;
 mod memlists;
+mod notify;
 mod pdh;
 mod privilege;
 mod process;
 mod storage;
 
+pub use files::*;
 pub use instance::*;
 pub use memlists::*;
+pub use notify::*;
 pub use pdh::*;
 pub use privilege::*;
 pub use process::*;
@@ -67,6 +79,7 @@ const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004_u32 as i32;
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 const SYSTEM_PAGEFILE_INFORMATION_CLASS: u32 = 18;
 const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: u32 = 80;
+const SYSTEM_PROCESS_ID_INFORMATION_CLASS: u32 = 88;
 const SYSTEM_COMBINE_PHYSICAL_MEMORY_INFORMATION_CLASS: u32 = 130;
 
 // SYSTEM_MEMORY_LIST_COMMAND values passed to NtSetSystemInformation(80)
@@ -159,6 +172,16 @@ extern "system" {
     fn PdhCloseQuery(query: isize) -> i32;
 }
 
+/// `C:\Windows\System32`, straight from Windows and not from an environment variable.
+pub fn system_dir() -> Result<PathBuf, String> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err("Windows did not say where its system folder is".to_string());
+    }
+    Ok(PathBuf::from(from_wide_slice(&buf)))
+}
+
 /// Converts a Rust string slice into a null-terminated UTF-16 `Vec<u16>`
 /// (the string format all `*W` Windows API functions expect).
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -171,8 +194,6 @@ pub fn from_wide_slice(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Queries ALL running processes and their exact RAM usage in one single syscall.
-/// Uses an 8-byte aligned `Vec<u64>` buffer and unaligned reads to eliminate UB.
 /// Decodes a kernel `UNICODE_STRING` whose characters live inside `buf` (the buffer that
 /// `NtQuerySystemInformation` filled). Returns `None` for an empty string, or when the pointer
 /// and length would reach outside `buf`: a malformed entry is skipped instead of letting

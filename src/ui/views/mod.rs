@@ -1,8 +1,7 @@
-//! Individual page views rendered inside the floating Zen canvas.
+//! One file per page. A page only reads `App` and calls its methods; it never talks to Windows.
 
 pub(super) mod autopilot;
 pub(super) mod history;
-pub(super) mod home;
-pub(super) mod services;
+pub(super) mod memory;
 pub(super) mod startup;
-pub(super) mod tuning;
+pub(super) mod system;

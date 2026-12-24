@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use serde::Serialize;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -43,6 +44,63 @@ pub struct StartupItem {
     pub approved_subkey: String, // StartupApproved subkey OR full UWP AppModel subkey path
     pub enabled: bool,
     pub protected: bool,
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Whether RamIQ's own value under the user's `Run` key exists and is not switched off in Task
+/// Manager.
+pub fn own_run_value_enabled(name: &str) -> bool {
+    enum_reg_string_values(HKEY_CURRENT_USER, RUN_KEY).iter().any(|(n, _)| n == name)
+        && is_enabled_in_approved(&read_approved_map(HKEY_CURRENT_USER, RUN_APPROVED_KEY), name)
+}
+
+/// Writes RamIQ's own value under the user's `Run` key, or removes it with `None`.
+pub fn set_own_run_value(name: &str, command: Option<&str>) -> Result<(), String> {
+    let (key, value) = (winapi::to_wide(RUN_KEY), winapi::to_wide(name));
+    let mut hkey: HKEY = null_mut();
+    let res = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if res != 0 {
+        return Err(format!("Could not open the Windows startup list (error {res})"));
+    }
+    let res = unsafe {
+        let res = match command {
+            Some(command) => {
+                let data = winapi::to_wide(command);
+                RegSetValueExW(hkey, value.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32)
+            }
+            None => RegDeleteValueW(hkey, value.as_ptr()),
+        };
+        RegCloseKey(hkey);
+        res
+    };
+    if res != 0 && !(command.is_none() && res == ERROR_FILE_NOT_FOUND) {
+        return Err(format!("Could not change the Windows startup list (error {res})"));
+    }
+    // Clears a "disabled" mark left by Task Manager, so switching on here really switches on.
+    restore_approved_value("HKCU", RUN_APPROVED_KEY, name, None)
+}
+
+/// Where Windows keeps programs that only an administrator can change.
+pub fn program_files_dir() -> Option<String> {
+    enum_reg_string_values(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion")
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("ProgramFilesDir"))
+        .map(|(_, dir)| dir)
 }
 
 /// Scans classic `Run` keys, Startup folders, AND Microsoft Store (UWP) startup tasks.
@@ -414,6 +472,11 @@ fn enum_reg_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
                 &mut data_len,
             )
         };
+        // One value too big for the buffer (error 234) must not hide the ones after it.
+        if res == ERROR_MORE_DATA {
+            idx += 1;
+            continue;
+        }
         if res != 0 {
             break;
         }
@@ -535,8 +598,12 @@ pub fn restore_approved_value(
             if s != 0 {
                 return Err(format!("Failed to open `{subkey}` for restore (error {s})"));
             }
-            let _ = unsafe { RegDeleteValueW(hkey, wide_val.as_ptr()) };
+            let res = unsafe { RegDeleteValueW(hkey, wide_val.as_ptr()) };
             unsafe { RegCloseKey(hkey) };
+            // 2 = the value is already gone, which is the state we want.
+            if res != 0 && res != 2 {
+                return Err(format!("Could not restore `{value_name}` (error {res})"));
+            }
             Ok(())
         }
     }
@@ -566,26 +633,22 @@ pub fn toggle_startup_item(item: &StartupItem, enable: bool) -> Result<String, S
         let prev_state = read_reg_dword(HKEY_CURRENT_USER, &item.approved_subkey, "State")
             .unwrap_or(if item.enabled { 2 } else { 1 });
         let new_state = if enable { 2 } else { 1 };
-        write_reg_dword(HKEY_CURRENT_USER, &item.approved_subkey, "State", new_state)?;
-
         let verb = if enable { "Enabled" } else { "Disabled" };
-        let id = undo::record(
+        undo::journaled(
             format!("{verb} Microsoft Store startup `{}`", item.name),
             UndoAction::UwpStartupToggle {
                 subkey: item.approved_subkey.clone(),
                 previous_state: prev_state,
             },
+            || write_reg_dword(HKEY_CURRENT_USER, &item.approved_subkey, "State", new_state),
         )?;
-        return Ok(format!(
-            "{verb} `{}` (Microsoft Store App). Saved to Undo History (#{id}).",
-            item.name
-        ));
+        return Ok(toggle_message(&item.name, enable));
     }
 
     // Classic Run / StartupFolder toggle via StartupApproved
     if item.scope == "HKLM" && !winapi::is_admin() {
         return Err(format!(
-            "`{}` is an all-users (HKLM) startup app. Click 'Unlock Full Control' in the sidebar first.",
+            "`{}` is an all-users (HKLM) startup app. Click Unlock at the top right first.",
             item.name
         ));
     }
@@ -601,9 +664,8 @@ pub fn toggle_startup_item(item: &StartupItem, enable: bool) -> Result<String, S
     let mut payload = [0u8; 12];
     payload[0] = if enable { 0x02 } else { 0x03 };
 
-    write_approved_value(root, &item.approved_subkey, &item.name, &payload)?;
     let verb = if enable { "Enabled" } else { "Disabled" };
-    let id = undo::record(
+    undo::journaled(
         format!("{verb} startup `{}` ({})", item.name, item.source_label),
         UndoAction::StartupToggle {
             scope: item.scope.clone(),
@@ -611,12 +673,17 @@ pub fn toggle_startup_item(item: &StartupItem, enable: bool) -> Result<String, S
             value_name: item.name.clone(),
             previous_bytes: prev,
         },
+        || write_approved_value(root, &item.approved_subkey, &item.name, &payload),
     )?;
+    Ok(toggle_message(&item.name, enable))
+}
 
-    Ok(format!(
-        "{verb} `{}` ({}). Saved to Undo History (#{id}).",
-        item.name, item.source_label
-    ))
+fn toggle_message(name: &str, enable: bool) -> String {
+    if enable {
+        format!("{name} will start when you sign in.")
+    } else {
+        format!("{name} will no longer start when you sign in.")
+    }
 }
 
 #[cfg(test)]
